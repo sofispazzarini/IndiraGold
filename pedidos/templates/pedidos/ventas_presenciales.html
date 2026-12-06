@@ -1414,6 +1414,7 @@
                                     <option value="">Seleccionar método</option>
                                     <option value="efectivo">Efectivo</option>
                                     <option value="mercado_pago">Mercado Pago</option>
+                                    <option value="mercado_pago_qr">QR de Mercado Pago</option>
                                     <option value="tarjeta">Tarjeta</option>
                                     <option value="transferencia">Transferencia</option>
 
@@ -3330,6 +3331,13 @@ async function abrirDetalleVenta(ventaId){
 
             html += `</div>`
 
+            html += `
+                <div id="pagos-venta" class="mb-4">
+                    <div class="fw-bold mb-2">Pagos registrados</div>
+                    ${renderPagosVenta(data.pagos || [])}
+                </div>
+            `
+
             // Historial de cambios registrados y notas de crédito de la venta
             if((data.cambios || []).length){
                 html += `<div class="mb-4"><div class="fw-bold mb-2">Cambios registrados</div>`
@@ -3444,6 +3452,7 @@ async function abrirDetalleVenta(ventaId){
                             <select id="nuevo-pago-metodo" class="form-select rounded-pill" style="flex:1 1 140px;" aria-label="Medio de pago del cobro">
                                 <option value="efectivo" ${data.metodo_pago_codigo === 'efectivo' ? 'selected' : ''}>Efectivo</option>
                                 <option value="mercado_pago" ${data.metodo_pago_codigo === 'mercado_pago' ? 'selected' : ''}>Mercado Pago</option>
+                                <option value="mercado_pago_qr" ${data.metodo_pago_codigo === 'mercado_pago_qr' ? 'selected' : ''}>QR de Mercado Pago</option>
                                 <option value="tarjeta" ${data.metodo_pago_codigo === 'tarjeta' ? 'selected' : ''}>Tarjeta</option>
                                 <option value="transferencia" ${data.metodo_pago_codigo === 'transferencia' ? 'selected' : ''}>Transferencia</option>
                             </select>
@@ -3481,6 +3490,32 @@ async function abrirDetalleVenta(ventaId){
             modal.show()
 
         }
+}
+
+function renderPagosVenta(pagos){
+    if(!pagos.length){
+        return '<div class="small text-muted">Todavía no hay pagos registrados.</div>'
+    }
+
+    return pagos.map(pago => {
+        const retencion = pago.retencion === null
+            ? '<div class="small text-muted">Retención no informada; neto no disponible.</div>'
+            : `<div class="small text-muted">Retención (${pago.retencion_porcentaje === null ? 'porcentaje no informado' : `${pago.retencion_porcentaje.toLocaleString('es-AR')}%`}): −${formatoPesos(pago.retencion)} · Neto ${formatoPesos(pago.neto)}</div>`
+        return `
+            <div class="rounded-4 p-3 mb-2" style="background:#faf7f2;">
+                <div class="d-flex justify-content-between gap-2">
+                    <div>
+                        <div class="small fw-bold">${escHtml(pago.metodo_pago)}</div>
+                        <div class="small text-muted">${escHtml(pago.fecha)}</div>
+                    </div>
+                    <div class="text-end">
+                        <div class="small fw-bold">${formatoPesos(pago.monto)}</div>
+                        ${retencion}
+                    </div>
+                </div>
+            </div>
+        `
+    }).join('')
 }
 
 // ---- Cambio de productos de la venta (registra el cambio y mueve el stock) ----
@@ -3794,6 +3829,14 @@ async function registrarPago(ventaId){
                     Pago registrado correctamente.
                 </div>
                 ${data.html}
+            `
+        }
+
+        const pagosVenta = document.getElementById('pagos-venta')
+        if(pagosVenta){
+            pagosVenta.innerHTML = `
+                <div class="fw-bold mb-2">Pagos registrados</div>
+                ${renderPagosVenta(data.pagos || [])}
             `
         }
 

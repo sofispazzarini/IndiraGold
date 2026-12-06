@@ -10,7 +10,7 @@ Sin dependencias de las vistas: lo usan las vistas de pago y el comando de diagn
 """
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
-METODOS_PAGO_PRESENCIAL = ('efectivo', 'mercado_pago', 'tarjeta', 'transferencia')
+METODOS_PAGO_PRESENCIAL = ('efectivo', 'mercado_pago', 'mercado_pago_qr', 'tarjeta', 'transferencia')
 
 
 def redondear(valor):

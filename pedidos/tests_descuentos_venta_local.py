@@ -37,7 +37,7 @@ class DescuentosVentaLocalTests(DatosStockMixin, TestCase):
         self.bota.save(update_fields=['precio'])
         pagina = self.admin_client.get(reverse('pedidos:ventas_presenciales'))
         self.assertEqual(pagina.context['descuentos_venta_local'], {
-            'efectivo': 5, 'transferencia': 10, 'mercado_pago': 0, 'tarjeta': 0,
+            'efectivo': 5, 'transferencia': 10, 'mercado_pago': 0, 'mercado_pago_qr': 0, 'tarjeta': 0,
         })
 
         venta = self.venta(self.registrar('transferencia', total_previsualizado='45000'))

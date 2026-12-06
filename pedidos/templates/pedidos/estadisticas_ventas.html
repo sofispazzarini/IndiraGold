@@ -474,9 +474,18 @@
       <div class="kpi-value" style="color: var(--burgundy);"><span class="currency">$</span>{{ total_gastos|pesos_numero }}</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label"><i class="bi bi-building"></i> Neto Negocio</div>
+      <div class="kpi-label"><i class="bi bi-building"></i> {% if neto_negocio_parcial %}Neto conocido (parcial){% else %}Neto Negocio{% endif %}</div>
       <div class="kpi-value"><span class="currency">$</span>{{ neto_negocio|pesos_numero }}</div>
-      <div style="font-size:.72rem; color:var(--muted); margin-top:.25rem;">Cobrado − notas de crédito − gastos − retenciones. No incluye deudas sin cobrar.</div>
+      {% if neto_negocio_parcial %}
+        <div class="alert alert-warning py-2 px-3 mt-2 mb-0" role="alert" style="font-size:.75rem;">
+          Hay {{ pagos_retencion_desconocida }} pago{{ pagos_retencion_desconocida|pluralize }} con retención sin informar
+          ({{ pagos_sin_costos }} online, {{ pagos_sin_retencion }} manual{{ pagos_sin_retencion|pluralize }},
+          {{ pagos_locales_sin_retencion }} local{{ pagos_locales_sin_retencion|pluralize }}).
+          El neto real podría ser menor; no se estimaron las retenciones faltantes.
+        </div>
+      {% else %}
+        <div style="font-size:.72rem; color:var(--muted); margin-top:.25rem;">Cobrado − notas de crédito − gastos − retenciones. No incluye deudas sin cobrar.</div>
+      {% endif %}
     </div>
     <div class="kpi-card">
       <div class="kpi-label"><i class="bi bi-bag-check"></i> Pedidos confirmados</div>
@@ -493,11 +502,9 @@
       <div style="font-size:.72rem; color:var(--muted); margin-top:.25rem;">Saldo sin cobrar de pedidos y ventas del local</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label"><i class="bi bi-credit-card"></i> Retenciones</div>
+      <div class="kpi-label"><i class="bi bi-credit-card"></i> {% if neto_negocio_parcial %}Retenciones conocidas{% else %}Retenciones{% endif %}</div>
       <div class="kpi-value" style="color: var(--muted);"><span class="currency">$</span>{{ total_retenciones|pesos_numero }}</div>
       <div style="font-size:.72rem; color:var(--muted); margin-top:.25rem;">MP online ${{ retenciones_mp_online|pesos_numero }} · Pedidos confirmados a mano ${{ retenciones_pagos_pedido|pesos_numero }} · Local ${{ retenciones_presenciales|pesos_numero }}</div>
-      {% if pagos_sin_retencion %}<div style="font-size:.72rem; color:var(--burgundy); margin-top:.25rem;">{{ pagos_sin_retencion }} pago{{ pagos_sin_retencion|pluralize }} con tarjeta o Mercado Pago sin retención calculada: no incluido{{ pagos_sin_retencion|pluralize }}</div>{% endif %}
-      {% if pagos_sin_costos %}<div style="font-size:.72rem; color:var(--burgundy); margin-top:.25rem;">{{ pagos_sin_costos }} pago{{ pagos_sin_costos|pluralize }} de Mercado Pago sin datos de costos: no incluido{{ pagos_sin_costos|pluralize }}</div>{% endif %}
     </div>
   </div>
 

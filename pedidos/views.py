@@ -2695,6 +2695,9 @@ def estadisticas_ventas(request):
         cantidad=Count('id'), total=Sum('total'), cobrado=Sum('monto_pagado'),
         retenciones=Sum('retencion'), deuda=Sum('saldo_pendiente'),
     )
+    pagos_locales_sin_retencion = PagoVentaLocal.objects.filter(
+        venta__in=ventas_locales_periodo, retencion__isnull=True,
+    ).count()
     total_ventas_locales = importes_local['total'] or Decimal('0.00')
 
     etiquetas_pago = dict(Pedido.METODOS_PAGO) | dict(VentaLocal.METODOS_PAGO)
@@ -2811,16 +2814,21 @@ def estadisticas_ventas(request):
     # costos del comercio + otros descuentos (= bruto - neto). El neto no se vuelve a restar, así
     # ningún cargo se descuenta dos veces. Los cargos que paga la clienta no son costo del comercio.
     pagos_online = Pago.objects.filter(pedido__in=pedidos)
-    costos_pagos_online = pagos_online.aggregate(
-        costos=Sum('retencion_mercado_pago'),
-        otros=Sum('otros_descuentos_mercado_pago'),
-    )
-    retenciones_mp = (costos_pagos_online['costos'] or Decimal('0.00')) + (costos_pagos_online['otros'] or Decimal('0.00'))
-    # Pagos sin datos de costos (la API no los informó): no se cuentan como cero, se avisan aparte
-    pagos_sin_costos = pagos_online.filter(
-        retencion_mercado_pago__isnull=True,
-        otros_descuentos_mercado_pago__isnull=True,
-    ).count()
+    retenciones_mp = Decimal('0.00')
+    pagos_sin_costos = 0
+    for monto, costos, otros, neto in pagos_online.values_list(
+        'monto', 'retencion_mercado_pago', 'otros_descuentos_mercado_pago', 'neto_recibido',
+    ):
+        if neto is not None:
+            # El neto de la API ya incluye todos los descuentos al comercio; no volver a sumar cargos.
+            retenciones_mp += monto - neto
+        elif costos is not None and otros is not None:
+            retenciones_mp += costos + otros
+        else:
+            # Con datos parciales solo se suma lo conocido y se advierte que el total no es completo.
+            retenciones_mp += costos or Decimal('0.00')
+            retenciones_mp += otros or Decimal('0.00')
+            pagos_sin_costos += 1
 
     # Neto recibido (lo que realmente entró en la billetera por MP)
     total_neto_recibido = (
@@ -2830,7 +2838,8 @@ def estadisticas_ventas(request):
         or Decimal('0.00')
     )
 
-    # Retenciones estimadas de ventas presenciales (% de Posnet o de Mercado Pago en el local de cada cobro)
+    # VentaLocal.retencion es el agregado histórico de sus cobros; no sumar PagoVentaLocal además
+    # porque duplicaría las retenciones de los pagos que ya tienen detalle individual.
     retenciones_presenciales = importes_local['retenciones'] or Decimal('0.00')
 
     # Retenciones estimadas de los pagos de pedidos confirmados a mano (tarjeta o Mercado Pago QR/link/Point).
@@ -2842,6 +2851,9 @@ def estadisticas_ventas(request):
     pagos_sin_retencion = pagos_manuales.filter(
         metodo_pago__in=('tarjeta', 'mercado_pago'), retencion__isnull=True,
     ).count()
+    pagos_retencion_desconocida = (
+        pagos_sin_costos + pagos_sin_retencion + pagos_locales_sin_retencion
+    )
 
     # Total retenciones = costos de Mercado Pago online + pedidos confirmados a mano + retenciones del local
     total_retenciones = retenciones_mp + retenciones_pagos_pedido + retenciones_presenciales
@@ -2883,7 +2895,10 @@ def estadisticas_ventas(request):
         'retenciones_mp_online': retenciones_mp,
         'retenciones_pagos_pedido': retenciones_pagos_pedido,
         'retenciones_presenciales': retenciones_presenciales,
+        'pagos_locales_sin_retencion': pagos_locales_sin_retencion,
         'pagos_sin_retencion': pagos_sin_retencion,
+        'pagos_retencion_desconocida': pagos_retencion_desconocida,
+        'neto_negocio_parcial': pagos_retencion_desconocida > 0,
         'total_neto_recibido': total_neto_recibido,
         'total_con_deudas': total_con_deudas,
         'total_original': total_vendido + total_descuentos,
@@ -3679,6 +3694,7 @@ def detalle_venta_local(request, venta_id):
         'metodo_entrega': venta.get_metodo_entrega_display() if hasattr(venta, 'get_metodo_entrega_display') else venta.metodo_entrega,
 
         'es_regalo': venta.es_regalo,
+        'pagos': datos_pagos_venta_local(venta),
 
         'ticket_cambio_url': f'/pedidos/venta-local/{venta.id}/ticket-cambio/',
 
@@ -3754,6 +3770,20 @@ def detalle_venta_local(request, venta_id):
     ]
 
     return JsonResponse(data)
+
+
+def datos_pagos_venta_local(venta):
+    return [
+        {
+            'fecha': timezone.localtime(pago.fecha).strftime('%d/%m/%Y %H:%M'),
+            'metodo_pago': pago.get_metodo_pago_display() or 'No especificado',
+            'monto': float(pago.monto),
+            'retencion_porcentaje': float(pago.retencion_porcentaje) if pago.retencion_porcentaje is not None else None,
+            'retencion': float(pago.retencion) if pago.retencion is not None else None,
+            'neto': float(pago.monto - pago.retencion) if pago.retencion is not None else None,
+        }
+        for pago in venta.pagos.order_by('fecha', 'pk')
+    ]
 
 
 def contexto_ticket_venta(venta):
@@ -4056,7 +4086,8 @@ def registrar_pago_venta(request, venta_id):
 
         'html': html,
 
-        'estado': venta.estado_pago
+        'estado': venta.estado_pago,
+        'pagos': datos_pagos_venta_local(venta),
     })
 
 

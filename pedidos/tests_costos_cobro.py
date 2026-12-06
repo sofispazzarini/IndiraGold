@@ -129,6 +129,16 @@ class PagoOnlineGuardaLosCostosTests(DatosStockMixin, TestCase):
         self.assertIsNone(pago.neto_recibido)
         self.assertIsNone(pago.otros_descuentos_mercado_pago)
 
+    def test_pago_aprobado_con_dinero_pendiente_de_liquidacion_queda_pagado(self):
+        pago = self.pagar(respuesta_api(
+            10000, 'account_money', cargos=[('mercadopago_fee', 'collector', 1500)],
+            neto=8500, money_release_status='pending',
+        ))
+        pedido = pago.pedido
+        self.assertEqual(pedido.estado, 'aceptado')
+        self.assertEqual((pedido.monto_pagado, pedido.deuda), (pedido.total, Decimal('0.00')))
+        self.assertEqual((pago.retencion_mercado_pago, pago.neto_recibido), (Decimal('1500.00'), Decimal('8500.00')))
+
 
 class CobrosEnElLocalTests(DatosStockMixin, TestCase):
     def setUp(self):
@@ -163,8 +173,33 @@ class CobrosEnElLocalTests(DatosStockMixin, TestCase):
         venta = self.vender('mercado_pago')
         self.assertEqual(venta.retencion, Decimal('200.00'))
         ConfiguracionPago.objects.filter(pk=1).update(retencion_mercado_pago_presencial_porcentaje=0)
+        pago_previo = venta.pagos.get()
+        pago_previo.refresh_from_db()
+        self.assertEqual((pago_previo.retencion_porcentaje, pago_previo.retencion), (Decimal('2.00'), Decimal('200.00')))
         otra = self.vender('mercado_pago', productos=[{'variante_id': self.remera_l.id, 'cantidad': 3, 'color': ''}])
         self.assertEqual((otra.monto_pagado, otra.retencion), (Decimal('3000.00'), Decimal('0.00')))
+
+    def test_qr_mercado_pago_es_valido_en_ventas_locales_y_guarda_su_detalle(self):
+        venta = self.vender('mercado_pago_qr', deuda='4000')
+        self.assertEqual(venta.retencion, Decimal('120.00'))
+        self.assertEqual(self.cobrar(venta, '1000', 'mercado_pago_qr').status_code, 200)
+
+        venta.refresh_from_db()
+        pago_inicial, pago_parcial = venta.pagos.order_by('id')
+        self.assertEqual((pago_inicial.metodo_pago, pago_parcial.metodo_pago), ('mercado_pago_qr', 'mercado_pago_qr'))
+        self.assertEqual((pago_parcial.retencion_porcentaje, pago_parcial.retencion), (Decimal('2.00'), Decimal('20.00')))
+
+        respuesta = self.admin_client.get(reverse('pedidos:detalle_venta_local', args=[venta.id]))
+        pagos = respuesta.json()['pagos']
+        self.assertEqual(len(pagos), 2)
+        self.assertEqual(
+            (pagos[0]['metodo_pago'], pagos[0]['monto'], pagos[0]['retencion'], pagos[0]['neto']),
+            ('Mercado Pago QR', 6000.0, 120.0, 5880.0),
+        )
+        self.assertEqual(
+            (pagos[1]['metodo_pago'], pagos[1]['retencion_porcentaje'], pagos[1]['retencion'], pagos[1]['neto']),
+            ('Mercado Pago QR', 2.0, 20.0, 980.0),
+        )
 
     def test_efectivo_no_tiene_retencion(self):
         self.assertEqual(self.vender('efectivo').retencion, Decimal('0.00'))
@@ -241,9 +276,15 @@ class EstadisticasNetoNegocioTests(DatosStockMixin, TestCase):
         self.assertEqual(contexto['ingresos_brutos'], Decimal('14000.00'))      # 10.000 + 1.000 + 3.000 cobrados
         self.assertEqual(contexto['total_notas_credito'], Decimal('800.00'))    # 500 del local + 300 del pedido
         self.assertEqual(contexto['total_retenciones'], Decimal('950.00'))      # 700 + 100 + 150
+        self.assertEqual(contexto['retenciones_mp_online'], Decimal('800.00'))
+        self.assertEqual(contexto['retenciones_pagos_pedido'], Decimal('0.00'))
+        self.assertEqual(contexto['retenciones_presenciales'], Decimal('150.00'))
+        self.assertEqual(contexto['pagos_locales_sin_retencion'], 0)
         self.assertEqual(contexto['pagos_sin_costos'], 1)
         self.assertEqual(contexto['total_deudas'], Decimal('2000.00'))          # el saldo de la venta del local
         self.assertEqual(contexto['neto_negocio'], Decimal('14000.00') - Decimal('800.00') - Decimal('1000.00') - Decimal('950.00'))
+        self.assertEqual(contexto['pagos_retencion_desconocida'], 1)
+        self.assertTrue(contexto['neto_negocio_parcial'])
         self.assertEqual(contexto['total_con_deudas'], Decimal('10000.00') + Decimal('1000.00') + Decimal('5000.00') - Decimal('800.00'))
 
     def test_pagos_anteriores_siguen_sumando_lo_guardado(self):
@@ -254,6 +295,74 @@ class EstadisticasNetoNegocioTests(DatosStockMixin, TestCase):
                             retencion_mercado_pago=Decimal('80.00'), neto_recibido=Decimal('920.00'))
         contexto = self.contexto()
         self.assertEqual((contexto['total_retenciones'], contexto['pagos_sin_costos']), (Decimal('80.00'), 0))
+        self.assertEqual(contexto['pagos_retencion_desconocida'], 0)
+        self.assertFalse(contexto['neto_negocio_parcial'])
+        self.assertContains(self.contexto_response(), 'Neto Negocio')
+
+    def test_neto_parcial_cuenta_desconocidos_online_manuales_y_locales(self):
+        pedido_online = self.crear_pedido(self.cliente_a, [(self.remera_m, 1, None)], estado='aceptado')
+        Pedido.objects.filter(pk=pedido_online.pk).update(monto_pagado=Decimal('1000.00'), deuda=0)
+        Pago.objects.create(
+            pedido=pedido_online, metodo='Mercado Pago', monto=Decimal('1000.00'),
+            retencion_mercado_pago=None, neto_recibido=None,
+        )
+
+        pedido_manual = self.crear_pedido(self.cliente_b, [(self.bota_m, 1, 'Rojo')], estado='aceptado')
+        Pedido.objects.filter(pk=pedido_manual.pk).update(monto_pagado=Decimal('1000.00'), deuda=0)
+        PagoPedido.objects.create(
+            pedido=pedido_manual, monto=Decimal('1000.00'), metodo_pago='tarjeta',
+        )
+
+        venta_local = VentaLocal.objects.create(
+            cliente=self.cliente_a, total=Decimal('1000.00'), monto_pagado=Decimal('1000.00'),
+            saldo_pendiente=Decimal('0.00'), estado_pago='PAGADO',
+        )
+        PagoVentaLocal.objects.create(
+            venta=venta_local, monto=Decimal('1000.00'), metodo_pago='tarjeta',
+            retencion=None, retencion_porcentaje=None,
+        )
+
+        respuesta = self.contexto_response()
+        contexto = respuesta.context
+        self.assertEqual(contexto['pagos_sin_costos'], 1)
+        self.assertEqual(contexto['pagos_sin_retencion'], 1)
+        self.assertEqual(contexto['pagos_locales_sin_retencion'], 1)
+        self.assertEqual(contexto['pagos_retencion_desconocida'], 3)
+        self.assertTrue(contexto['neto_negocio_parcial'])
+        self.assertContains(respuesta, 'Neto conocido (parcial)')
+        self.assertContains(respuesta, 'El neto real podría ser menor')
+
+    def test_estadisticas_avisan_si_faltan_componentes_de_costos_api(self):
+        pedido = self.crear_pedido(self.cliente_a, [(self.remera_m, 1, None)], estado='aceptado')
+        Pedido.objects.filter(pk=pedido.pk).update(monto_pagado=Decimal('1000.00'), deuda=0)
+        Pago.objects.create(
+            pedido=pedido, metodo='Mercado Pago', monto=Decimal('1000.00'),
+            retencion_mercado_pago=Decimal('96.80'), neto_recibido=None,
+            otros_descuentos_mercado_pago=None,
+        )
+
+        contexto = self.contexto()
+        self.assertEqual(contexto['retenciones_mp_online'], Decimal('96.80'))
+        self.assertEqual(contexto['pagos_sin_costos'], 1)
+
+    def test_pago_local_con_retencion_null_se_marca_desconocido_y_no_se_suma_como_cero(self):
+        venta = self.admin_client.post(reverse('pedidos:registrar_venta_local'), json.dumps({
+            'cliente_id': self.cliente_a.user_id, 'metodo_pago': 'tarjeta', 'metodo_entrega': 'local',
+            'nueva_deuda': '0', 'productos': [{'variante_id': self.bota_m.id, 'cantidad': 2, 'color': 'Rojo'}],
+        }), content_type='application/json').json()
+        pago = PagoVentaLocal.objects.get(venta_id=venta['venta_id'])
+        PagoVentaLocal.objects.filter(pk=pago.pk).update(retencion=None, retencion_porcentaje=None)
+
+        detalle = self.admin_client.get(reverse('pedidos:detalle_venta_local', args=[venta['venta_id']])).json()
+        self.assertIsNone(detalle['pagos'][0]['retencion'])
+        self.assertIsNone(detalle['pagos'][0]['neto'])
+        contexto = self.contexto()
+        self.assertEqual(contexto['pagos_locales_sin_retencion'], 1)
+        self.assertTrue(contexto['neto_negocio_parcial'])
+        self.assertContains(self.contexto_response(), 'El neto real podría ser menor')
+
+    def contexto_response(self):
+        return self.admin_client.get(reverse('pedidos:estadisticas_ventas'), {'tipo_periodo': 'hoy'})
 
 
 class ConfiguracionYDiagnosticoTests(DatosStockMixin, TestCase):
