@@ -5,9 +5,12 @@ from django.contrib.auth.views import PasswordChangeView
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required, user_passes_test
 from config.permisos import admin_required
-import random
+from config.seguridad import url_segura
+import logging
+import secrets
 from decimal import Decimal, InvalidOperation
 from django.core.mail import send_mail
+from django.utils import timezone
 from django.conf import settings
 from config.contacto import whatsapp_numero_visible
 from django.shortcuts import render, redirect, get_object_or_404
@@ -28,9 +31,20 @@ from .forms_manual import RegistroManualClienteForm, EditarClienteForm, NuevaDir
 from django.views.decorators.http import require_POST
 from django.http import JsonResponse
 from django.contrib.auth.decorators import user_passes_test
-from carritos.utils import vincular_carrito_con_usuario
-from django.http import JsonResponse
-from django.contrib.auth.models import User
+from carritos.utils import (
+    SESSION_CART_COLORS_KEY,
+    SESSION_CART_STARTED_AT_KEY,
+    expire_cart_if_needed,
+    get_or_create_cart,
+    vincular_carrito_con_usuario,
+)
+
+logger = logging.getLogger(__name__)
+
+CODIGO_EMAIL_TTL_SEGUNDOS = 15 * 60
+CODIGO_EMAIL_MAX_INTENTOS = 5
+
+
 # --- LOGOUT VIEW ---
 def logout_view(request):
     # Solo por POST (con CSRF): un link o una imagen de otra página no puede cerrar la sesión
@@ -40,10 +54,10 @@ def logout_view(request):
     # Solo limpiamos la sesión
     if 'carrito' in request.session:
         del request.session['carrito']
-    if 'carrito_colores' in request.session:
-        del request.session['carrito_colores']
-    if 'cart_started_at' in request.session:
-        del request.session['cart_started_at']
+    if SESSION_CART_COLORS_KEY in request.session:
+        del request.session[SESSION_CART_COLORS_KEY]
+    if SESSION_CART_STARTED_AT_KEY in request.session:
+        del request.session[SESSION_CART_STARTED_AT_KEY]
     request.session.modified = True
     logout(request)
     return redirect(reverse('home:home'))
@@ -426,8 +440,8 @@ def registro(request):
             ):
                 error = 'Ya existe una cuenta registrada con estos datos (DNI o correo electrónico).'
             else:
-                # Generar código de verificación
-                codigo = str(random.randint(100000, 999999))
+                # Generar código de verificación criptográficamente seguro con vencimiento y límite de intentos
+                codigo = f'{secrets.randbelow(900000) + 100000}'
                 # Guardar datos y código en sesión
                 # La contraseña no queda en claro en la sesión (tabla django_session): solo su hash
                 datos_sesion = dict(form.cleaned_data)
@@ -435,6 +449,8 @@ def registro(request):
                 datos_sesion.pop('password2', None)
                 request.session['registro_data'] = datos_sesion
                 request.session['codigo_verificacion'] = codigo
+                request.session['codigo_verificacion_expira'] = int(timezone.now().timestamp()) + CODIGO_EMAIL_TTL_SEGUNDOS
+                request.session['codigo_verificacion_intentos'] = 0
                 request.session['email_verificado'] = False
                 # Enviar email (si falla, se avisa y el formulario conserva lo cargado)
                 try:
@@ -448,6 +464,8 @@ def registro(request):
                     )
                 except Exception:
                     request.session.pop('codigo_verificacion', None)
+                    request.session.pop('codigo_verificacion_expira', None)
+                    request.session.pop('codigo_verificacion_intentos', None)
                     error = (
                         'No pudimos enviarte el código de verificación por mail. '
                         'Revisá que el correo esté bien escrito e intentá de nuevo en unos minutos.'
@@ -474,17 +492,45 @@ def registro(request):
 
 
 
+@require_POST
 def verificar_codigo_email(request):
-    if request.method == 'POST':
-        codigo_usuario = (request.POST.get('codigo') or '').strip()
-        codigo_sesion = request.session.get('codigo_verificacion')
-        if not codigo_usuario:
-            return JsonResponse({'success': False, 'error': 'Ingresá el código que te enviamos por mail.'})
-        if codigo_usuario and codigo_sesion and codigo_usuario == codigo_sesion:
-            request.session['email_verificado'] = True
-            return JsonResponse({'success': True})
-        return JsonResponse({'success': False, 'error': 'Código incorrecto'})
-    return JsonResponse({'success': False, 'error': 'Método no permitido'})
+    codigo_usuario = (request.POST.get('codigo') or '').strip()
+    codigo_sesion = request.session.get('codigo_verificacion')
+    if not codigo_usuario:
+        return JsonResponse({'success': False, 'error': 'Ingresá el código que te enviamos por mail.'})
+    if not codigo_sesion:
+        return JsonResponse({'success': False, 'error': 'El código venció o no existe. Solicitá uno nuevo.'})
+
+    expira = request.session.get('codigo_verificacion_expira')
+    try:
+        expira_ts = int(expira) if expira is not None else None
+    except (TypeError, ValueError):
+        expira_ts = None
+    # Fail-closed: si falta la fecha de vencimiento o ya venció, invalidar el código
+    if expira_ts is None or int(timezone.now().timestamp()) > expira_ts:
+        for clave in ('codigo_verificacion', 'codigo_verificacion_expira', 'codigo_verificacion_intentos'):
+            request.session.pop(clave, None)
+        return JsonResponse({'success': False, 'error': 'El código venció. Volvé a solicitar uno nuevo.'})
+
+    intentos = int(request.session.get('codigo_verificacion_intentos') or 0)
+    if intentos >= CODIGO_EMAIL_MAX_INTENTOS:
+        for clave in ('codigo_verificacion', 'codigo_verificacion_expira', 'codigo_verificacion_intentos'):
+            request.session.pop(clave, None)
+        return JsonResponse({'success': False, 'error': 'Superaste los intentos permitidos. Solicitá un código nuevo.'})
+
+    if secrets.compare_digest(codigo_usuario, str(codigo_sesion)):
+        request.session['email_verificado'] = True
+        for clave in ('codigo_verificacion', 'codigo_verificacion_expira', 'codigo_verificacion_intentos'):
+            request.session.pop(clave, None)
+        return JsonResponse({'success': True})
+
+    intentos += 1
+    request.session['codigo_verificacion_intentos'] = intentos
+    if intentos >= CODIGO_EMAIL_MAX_INTENTOS:
+        for clave in ('codigo_verificacion', 'codigo_verificacion_expira', 'codigo_verificacion_intentos'):
+            request.session.pop(clave, None)
+        return JsonResponse({'success': False, 'error': 'Superaste los intentos permitidos. Solicitá un código nuevo.'})
+    return JsonResponse({'success': False, 'error': 'Código incorrecto'})
 
 
 def leer_ubicacion_confirmada(post):
@@ -508,6 +554,8 @@ def leer_ubicacion_confirmada(post):
 
 
 def confirmar_direccion(request):
+    if request.user.is_authenticated:
+        return ir_a_mi_cuenta(request.user)
     data = request.session.get("registro_data")
 
     if not data:
@@ -552,16 +600,30 @@ def confirmar_direccion(request):
             except IntegrityError:
                 request.session["confirmar_direccion_error"] = "Ya existe una cuenta con ese DNI o correo. Iniciá sesión con tu DNI o volvé al registro con otros datos."
                 return redirect("users:confirmar_direccion")
-            for clave in ("registro_data", "codigo_verificacion", "email_verificado"):
+            for clave in (
+                "registro_data",
+                "codigo_verificacion",
+                "codigo_verificacion_expira",
+                "codigo_verificacion_intentos",
+                "email_verificado",
+            ):
                 request.session.pop(clave, None)
             # Cuenta creada: entra directo, con aviso (antes caía en el login vacío sin ningún mensaje)
+            expire_cart_if_needed(request.session)
             carrito_temporal = request.session.get('carrito', {})
+            colores_temporales = request.session.get(SESSION_CART_COLORS_KEY, {})
             sesion_anterior = request.session.session_key
             auth_login(request, cliente.user, backend='django.contrib.auth.backends.ModelBackend')
             from carritos.utils import vincular_carrito_con_usuario
-            vincular_carrito_con_usuario(request, session_id_previo=sesion_anterior, carrito_sesion=carrito_temporal)
+            vincular_carrito_con_usuario(
+                request,
+                session_id_previo=sesion_anterior,
+                carrito_sesion=carrito_temporal,
+                colores_sesion=colores_temporales,
+            )
             messages.success(request, f'¡Listo, {cliente.user.first_name}! Tu cuenta está creada. Para entrar la próxima vez usá tu DNI y tu contraseña.')
-            if carrito_temporal:
+            carrito_actual = get_or_create_cart(request)
+            if carrito_actual and carrito_actual.items.exists():
                 return redirect("pedidos:checkout")
             return redirect("home:home")
         # Redirect (no render) para que recargar la página no reenvíe la confirmación
@@ -590,51 +652,64 @@ def login_view(request):
     error = None
     # Ya logueado: no se vuelve a mostrar el login (va a la página pedida o a su panel)
     if request.user.is_authenticated and request.method == 'GET':
-        next_url = request.GET.get('next')
-        if next_url and url_has_allowed_host_and_scheme(next_url, allowed_hosts={request.get_host()}, require_https=request.is_secure()):
+        next_url = url_segura(request, request.GET.get('next'), None)
+        if next_url:
             return redirect(next_url)
         return ir_a_mi_cuenta(request.user)
     if request.method == 'POST':
         # Sin espacios ni puntos (el autocompletado del celular suele agregar un espacio al final)
         dni = (request.POST.get('username') or '').strip().replace('.', '')
         password = request.POST.get('password')
-        
+
         user = authenticate(request, username=dni, password=password)
         if user is not None:
-            carrito_temporal = request.session.get('carrito', {})
-            old_session_key = request.session.session_key
-            
-            auth_login(request, user) # Django limpia la sesión acá
+            # Si ya había otra cuenta autenticada en este navegador, no heredar ni fusionar su sesión
+            if request.user.is_authenticated:
+                carrito_temporal = {}
+                colores_temporales = {}
+                old_session_key = None
+            else:
+                expire_cart_if_needed(request.session)
+                carrito_temporal = request.session.get('carrito', {})
+                colores_temporales = request.session.get(SESSION_CART_COLORS_KEY, {})
+                old_session_key = request.session.session_key
+
+            auth_login(request, user) # Django rota o limpia la sesión acá
+            for clave in (
+                'registro_data',
+                'codigo_verificacion',
+                'codigo_verificacion_expira',
+                'codigo_verificacion_intentos',
+                'email_verificado',
+            ):
+                request.session.pop(clave, None)
 
             # Vincular carrito de invitado con usuario (ANTES de cualquier redirect)
-            from carritos.utils import vincular_carrito_con_usuario, get_or_create_cart
-            vincular_carrito_con_usuario(request, session_id_previo=old_session_key, carrito_sesion=carrito_temporal)
+            vincular_carrito_con_usuario(
+                request,
+                session_id_previo=old_session_key,
+                carrito_sesion=carrito_temporal,
+                colores_sesion=colores_temporales,
+            )
 
             # Si vino de una página que pedía login (?next=), vuelve ahí (solo URLs de este sitio)
-            next_url = request.POST.get('next') or request.GET.get('next')
-            if next_url and url_has_allowed_host_and_scheme(
-                next_url, allowed_hosts={request.get_host()}, require_https=request.is_secure()
-            ):
+            next_url = url_segura(request, request.POST.get('next') or request.GET.get('next'), None)
+            if next_url:
                 return redirect(next_url)
 
-            # REDIRECCIÓN INTELIGENTE
+            # REDIRECCIÓN INTELIGENTE (usa el carrito real resultante en BD, nunca la sesión previa)
             if user.is_superuser:
                 return redirect('users:dashboard_admin')
+            if user.is_staff:
+                return redirect('home:home')
 
-            # Redirigir SIEMPRE a checkout si el usuario tenía productos en el carrito de la sesión antes de loguear
-            if carrito_temporal and any(int(q) > 0 for q in carrito_temporal.values()):
+            carrito = get_or_create_cart(request)
+            if carrito and carrito.items.exists():
                 return redirect('pedidos:checkout')
-            # Si no, verificar si el carrito en BD tiene productos
-            try:
-                carrito = get_or_create_cart(request)
-                if carrito.items.exists():
-                    return redirect('pedidos:checkout')
-            except Exception:
-                pass
             return redirect('users:dashboard_cliente')
 
-            
         else:
+            logger.warning('Intento de inicio de sesión fallido.')
             error = 'DNI o contraseña incorrectos.'
             
     return render(request, 'users/login.html', {'error': error})

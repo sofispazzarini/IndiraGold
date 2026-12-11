@@ -39,7 +39,7 @@
         <form method="post" action="{% url 'pedidos:eliminar_item_carrito' item.variante_id %}" class="js-cart-form" style="display:inline">
           {% csrf_token %}
           <input type="hidden" name="cart_key" value="{{ item.cart_key|default:item.variante_id }}">
-          <input type="hidden" name="next" value="{{ request.get_full_path }}" />
+          <input type="hidden" name="next" value="{{ cart_next_url|default:request.get_full_path }}" />
           <button type="submit" class="cart-item__remove" aria-label="Eliminar del carrito" title="Eliminar" style="color:#ef4444">
             <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" aria-hidden="true">
               <path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5Zm2.5 0A.5.5 0 0 1 8.5 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5Zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6Z"/>
@@ -51,7 +51,7 @@
         <form method="post" action="{% url 'carritos:eliminar_producto' %}" class="js-cart-form" style="display:inline">
           {% csrf_token %}
           <input type="hidden" name="cart_key" value="{{ item.cart_key|default:item.variante_id }}" /> 
-          <input type="hidden" name="next" value="{{ request.get_full_path }}" />
+          <input type="hidden" name="next" value="{{ cart_next_url|default:request.get_full_path }}" />
           <button type="submit" class="cart-item__remove" aria-label="Eliminar del carrito" title="Eliminar" style="color:#ef4444">
             <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" aria-hidden="true">
               <path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5Zm2.5 0A.5.5 0 0 1 8.5 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5Zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6Z"/>

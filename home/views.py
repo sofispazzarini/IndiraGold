@@ -64,7 +64,8 @@ class HomePublicaView(TemplateView):
     template_name = 'home_publico.html'
     def get_context_data(self, **kwargs):
         ctx = super().get_context_data(**kwargs)
-        expire_cart_if_needed(self.request.session)
+        if not self.request.user.is_authenticated:
+            expire_cart_if_needed(self.request.session)
 
         productos = Producto.objects.filter(activo=True).select_related('categoria').prefetch_related(
             'imagenes', 'variantes__talle', 'variantes__colores', 'variantes__variante_colores__color'
@@ -139,18 +140,8 @@ class HomePublicaView(TemplateView):
                     total_price += item_db.subtotal
 
                 # Sincronizar sesión con formato correcto
-                carrito_sincronizado = {}
-                colores_sincronizados = {}
-                for item_db in carrito.items.all():
-                    item_key = _make_cart_item_key(item_db.variante.id, item_db.color_nombre, item_db.color_hex)
-                    carrito_sincronizado[item_key] = item_db.cantidad
-                    colores_sincronizados[item_key] = {
-                        "nombre": item_db.color_nombre,
-                        "hex": item_db.color_hex,
-                    }
-                self.request.session['carrito'] = carrito_sincronizado
-                self.request.session[SESSION_CART_COLORS_KEY] = colores_sincronizados
-                self.request.session.modified = True
+                from carritos.utils import sincronizar_sesion_carrito
+                sincronizar_sesion_carrito(self.request.session, carrito)
             except Exception:
                 pass
         else:

@@ -1,5 +1,9 @@
 from __future__ import annotations
+from datetime import timedelta
 import json
+import logging
+
+logger = logging.getLogger(__name__)
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
@@ -16,13 +20,20 @@ from productos.models import Producto
 from productos.models import Talle, Color
 from pedidos.models import Pedido, PedidoItem
 from users.models import Cliente
+from config.seguridad import url_segura
 from .utils import (
+	CART_EXPIRATION_SECONDS,
+	buscar_item_carrito,
+	cantidad_variante_en_carrito_bd,
 	clear_cart_session,
 	expire_cart_if_needed,
 	get_cart_seconds_left,
 	set_cart_started_at_if_missing,
+	sincronizar_sesion_carrito,
+	vaciar_carrito_si_vencio,
 	SESSION_CART_COLORS_KEY,
 	SESSION_CART_ITEM_KEY_SEPARATOR,
+	SESSION_CART_STARTED_AT_KEY,
 	_normalize_hex,
 	_normalize_color_token,
 	_make_cart_item_key,
@@ -69,6 +80,29 @@ def _is_ajax(request: HttpRequest) -> bool:
 	return request.headers.get("X-Requested-With") == "XMLHttpRequest"
 
 
+def _url_retorno_carrito(request: HttpRequest) -> str:
+	"""Devuelve una URL de retorno segura (GET) para los formularios del mini-carrito.
+	Evita propagar endpoints POST-only (ej. /carritos/agregar/) cuando el fragmento se
+	renderiza en una respuesta AJAX."""
+	rutas_solo_post = {
+		reverse("carritos:agregar_producto"),
+		reverse("carritos:eliminar_producto"),
+		reverse("carritos:sumar_producto"),
+		reverse("carritos:restar_producto"),
+		reverse("carritos:expirar_carrito"),
+		reverse("carritos:restaurar_carrito"),
+	}
+	fallback = reverse("home:home")
+	if request.method == "GET":
+		candidata = request.get_full_path()
+	else:
+		candidata = request.POST.get("next") or request.GET.get("next") or request.META.get("HTTP_REFERER")
+	destino = url_segura(request, candidata, fallback)
+	if destino.split("?", 1)[0] in rutas_solo_post:
+		return fallback
+	return destino
+
+
 def _render_cart_fragment(request: HttpRequest):
 	ctx = _build_home_context(request)
 	return render(request, "carritos/_cart_fragment.html", ctx)
@@ -84,7 +118,7 @@ def agregar_producto(request):
 	if not next_url:
 		next_url = reverse("home:home")
 
-	if expire_cart_if_needed(request.session):
+	if not request.user.is_authenticated and expire_cart_if_needed(request.session):
 		messages.info(request, "Tu carrito expiró luego de 1 hora y fue reiniciado.")
 
 	# Validaciones básicas
@@ -109,7 +143,8 @@ def agregar_producto(request):
 
 		variante = Variante.objects.select_related("producto").get(
 			pk=variante_id_int,
-			activa=True
+			activa=True,
+			producto__activo=True,
 		)
 		colores_variante = list(variante.colores.all())
 		colores_validos = {color.nombre.lower(): color for color in colores_variante}
@@ -137,11 +172,8 @@ def agregar_producto(request):
 				activo=True
 			).first()
 
-		# Normalizar formato HEX (asegurar leading '#')
-		if color_hex:
-			color_hex = color_hex.strip()
-			if color_hex and not color_hex.startswith('#'):
-				color_hex = f"#{color_hex}"
+		# Normalizar formato HEX de manera uniforme (#rrggbb en minúsculas o None)
+		color_hex = _normalize_hex(color_hex)
 
 		producto = variante.producto
 
@@ -165,8 +197,21 @@ def agregar_producto(request):
 
 		return _render_next(request, next_url)
 
-	# Carrito actual
-	cart = _get_session_cart(request.session)
+	# Carrito actual: para usuarios autenticados la fuente de verdad es la BD (no la sesión)
+	carrito_auth = None
+	if request.user.is_authenticated:
+		carrito_auth = get_or_create_cart(request)
+		if carrito_auth is None:
+			messages.error(request, "Los administradores no pueden agregar productos al carrito.")
+			if _is_ajax(request):
+				return _render_cart_fragment(request)
+			return _render_next(request, next_url)
+		cart = {}
+		for item_db in carrito_auth.items.all():
+			item_key_db = _make_cart_item_key(item_db.variante_id, item_db.color_nombre, item_db.color_hex)
+			cart[item_key_db] = cart.get(item_key_db, 0) + item_db.cantidad
+	else:
+		cart = _get_session_cart(request.session)
 
 	key = _make_cart_item_key(variante.id, color_nombre=color_nombre, color_hex=color_hex)
 
@@ -215,39 +260,32 @@ def agregar_producto(request):
 	if request.user.is_authenticated:
 
 		try:
-			carrito = get_or_create_cart(request)
-
-			# Los administradores no tienen carrito
-			if carrito is None:
-				messages.error(request, "Los administradores no pueden agregar productos al carrito.")
-				if _is_ajax(request):
-					return _render_cart_fragment(request)
-				return _render_next(request, next_url)
+			carrito = carrito_auth
 
 			from .models import CarritoItem
-			from decimal import Decimal
 			from datetime import timedelta
 
 			# Si el carrito estaba vacío, reiniciar el cronómetro
 			carrito_estaba_vacio = carrito.items.count() == 0
 			if carrito_estaba_vacio:
 				carrito.expires_at = timezone.now() + timedelta(hours=1)
-				carrito.save()
+				carrito.save(update_fields=['expires_at'])
 
 			# Precio con la oferta activa aplicada (mismo cálculo que para invitados)
 			precio_con_descuento = precio_unitario_vigente(variante)
 
-			item = carrito.items.filter(
-				variante=variante,
+			item = buscar_item_carrito(
+				carrito,
+				variante.id,
 				color_nombre=color_nombre or None,
-				color_hex=color_hex or None,
-			).first()
+				color_hex=color_hex,
+			)
 			if not item:
 				item = CarritoItem.objects.create(
 					carrito=carrito,
 					variante=variante,
 					color_nombre=color_nombre or None,
-					color_hex=color_hex or None,
+					color_hex=color_hex,
 					cantidad=0,
 					precio_unitario=precio_con_descuento,
 					precio_total=0,
@@ -256,30 +294,15 @@ def agregar_producto(request):
 			item.cantidad = new_qty_this_key
 			item.precio_unitario = precio_con_descuento
 			item.precio_total = item.cantidad * item.precio_unitario
-			item.color_nombre = color_nombre or item.color_nombre
-			item.color_hex = color_hex or item.color_hex
+			item.color_nombre = color_nombre or item.color_nombre or None
+			item.color_hex = color_hex or _normalize_hex(item.color_hex)
 			item.save()
 
 			# Sincronizar sesión con BD
-			carrito_final = {}
-
-			for item_db in carrito.items.all():
-				item_key = _make_cart_item_key(item_db.variante.id, item_db.color_nombre, item_db.color_hex)
-				carrito_final[item_key] = item_db.cantidad
-
-			request.session['carrito'] = carrito_final
-			colores_final = {}
-			for item_db in carrito.items.all():
-				item_key = _make_cart_item_key(item_db.variante.id, item_db.color_nombre, item_db.color_hex)
-				colores_final[item_key] = {
-					"nombre": item_db.color_nombre,
-					"hex": item_db.color_hex,
-				}
-			request.session[SESSION_CART_COLORS_KEY] = colores_final
-			request.session.modified = True
+			sincronizar_sesion_carrito(request.session, carrito)
 
 		except Exception as e:
-			messages.error(request, f"Error al agregar al carrito: {str(e)}")
+			messages.error(request, "No pudimos agregar el producto al carrito. Intentá de nuevo.")
 
 			if _is_ajax(request):
 				return _render_cart_fragment(request)
@@ -343,8 +366,12 @@ def eliminar_producto(request):
 	# Si el usuario está autenticado, eliminar de BD
 	if request.user.is_authenticated:
 		try:
-			from .models import CarritoItem
 			carrito = get_or_create_cart(request)
+			if carrito is None:
+				messages.error(request, "Los administradores no tienen carrito.")
+				if _is_ajax(request):
+					return _render_cart_fragment(request)
+				return _render_next(request, next_url)
 
 			# Buscar items que coincidan con la clave del carrito
 			# Primero intentar encontrar por cart_key exacto comparando con los items de BD
@@ -361,30 +388,13 @@ def eliminar_producto(request):
 			
 			if items_a_eliminar.exists():
 				items_a_eliminar.delete()
-				# Actualizar sesión: sumar cantidades por producto_id
-				carrito_final = {}
-				for item_db in carrito.items.all():
-					item_key = _make_cart_item_key(item_db.variante.id, item_db.color_nombre, item_db.color_hex)
-					carrito_final[item_key] = item_db.cantidad
-				request.session['carrito'] = carrito_final
-				request.session[SESSION_CART_COLORS_KEY] = {
-					_make_cart_item_key(item_db.variante.id, item_db.color_nombre, item_db.color_hex): {
-						"nombre": item_db.color_nombre,
-						"hex": item_db.color_hex,
-					}
-					for item_db in carrito.items.all()
-				}
-				request.session.modified = True
-
-				# Si el carrito quedó vacío, limpiar el timer
-				if carrito.items.count() == 0:
-					clear_cart_session(request.session)
-
+				sincronizar_sesion_carrito(request.session, carrito)
 				messages.success(request, "Producto eliminado del carrito.")
 			else:
 				messages.info(request, "Ese producto no está en tu carrito.")
-		except Exception as e:
-			messages.error(request, f"Error al eliminar: {str(e)}")
+		except Exception:
+			logger.exception("Error al eliminar producto del carrito")
+			messages.error(request, "No pudimos eliminar el producto del carrito. Intentá de nuevo.")
 	else:
 		# Usuario invitado: eliminar de sesión
 		cart = _get_session_cart(request.session)
@@ -434,7 +444,7 @@ def confirmar_compra(request):
 	# sin validar stock por color y sin reponer al cancelar). Todas las compras van por el checkout.
 	return redirect('pedidos:checkout')
 	next_url = request.POST.get("next") or reverse("home:home")
-	if expire_cart_if_needed(request.session):
+	if not request.user.is_authenticated and expire_cart_if_needed(request.session):
 		messages.info(request, "Tu carrito expiró luego de 1 hora y fue reiniciado.")
 		return redirect(next_url)
 
@@ -598,7 +608,8 @@ def _build_producto_detail_context(producto: Producto | None):
 
 
 def _build_home_context(request):
-	expire_cart_if_needed(request.session)
+	if not request.user.is_authenticated:
+		expire_cart_if_needed(request.session)
 
 	productos = Producto.objects.filter(activo=True).prefetch_related('variantes__talle', 'variantes__variante_colores__color')
 
@@ -669,18 +680,7 @@ def _build_home_context(request):
 					total_price += item_db.subtotal
 
 				# Sincronizar sesión con BD para consistencia
-				carrito_sincronizado = {}
-				colores_sincronizados = {}
-				for item_db in carrito.items.all():
-					item_key = _make_cart_item_key(item_db.variante.id, item_db.color_nombre, item_db.color_hex)
-					carrito_sincronizado[item_key] = item_db.cantidad
-					colores_sincronizados[item_key] = {
-						"nombre": item_db.color_nombre,
-						"hex": item_db.color_hex,
-					}
-				request.session['carrito'] = carrito_sincronizado
-				request.session[SESSION_CART_COLORS_KEY] = colores_sincronizados
-				request.session.modified = True
+				sincronizar_sesion_carrito(request.session, carrito)
 		except Exception as e:
 			# Si hay error, continuar sin items
 			pass
@@ -765,113 +765,198 @@ def _build_home_context(request):
 		"cart_count": total_qty,
 		"cart_total": total_price,
 		"cart_expires_in": get_cart_seconds_left(request.session, carrito_db),
+		"cart_next_url": _url_retorno_carrito(request),
 	}
 
 
 @require_POST
 def sumar_producto(request):
 	cart_key = request.POST.get("cart_key") or request.POST.get("variante_id")
-	next_url = request.POST.get("next") or request.GET.get("next")
+	destino = url_segura(
+		request,
+		request.POST.get("next") or request.GET.get("next"),
+		reverse("home:home"),
+	)
+
+	if not request.user.is_authenticated and expire_cart_if_needed(request.session):
+		messages.info(request, "Tu carrito expiró luego de 1 hora y fue reiniciado.")
+		return redirect(destino)
 
 	try:
-		variante_id_int, _color_token = _parse_cart_item_key(cart_key)
+		variante_id_int, color_token = _parse_cart_item_key(cart_key)
 		if not variante_id_int:
 			raise ValueError("Producto inválido")
 	except (TypeError, ValueError):
 		messages.error(request, "Producto inválido.")
-		# Sin "next" se vuelve a la tienda (antes daba error 500)
-		return redirect(next_url or reverse("home:home"))
+		return redirect(destino)
 
-	# Obtener variante y stock por color
-	from productos.models import Variante, VarianteColor
-	variante = Variante.objects.filter(id=variante_id_int, activa=True).first()
+	# Obtener variante y resolver color válido de la variante
+	from productos.models import Variante
+	from productos.stock import obtener_variante_color, usa_stock_por_color
+	variante = Variante.objects.select_related("producto").filter(
+		id=variante_id_int, activa=True, producto__activo=True
+	).first()
 	if not variante:
 		messages.error(request, "Producto no disponible.")
-		return redirect(next_url or reverse("home:home"))
+		return redirect(destino)
 
 	color_data = request.session.get(SESSION_CART_COLORS_KEY, {}).get(str(cart_key), {})
 	if isinstance(color_data, str):
 		color_data = {"nombre": color_data, "hex": None}
-	color_nombre = color_data.get("nombre")
-	color_hex = color_data.get("hex")
+	color_nombre = (color_data.get("nombre") or "").strip() or None
+	color_hex = _normalize_hex(color_data.get("hex"))
 
-	# Determinar stock disponible por color
-	variante_color = None
+	colores_variante = list(variante.colores.all())
+	color_obj = None
 	if color_nombre:
-		variante_color = VarianteColor.objects.filter(
-			variante=variante,
-			color__nombre__iexact=color_nombre,
-			activo=True
-		).first()
-	stock_disponible = variante_color.stock if variante_color else variante.stock
+		color_obj = next((c for c in colores_variante if c.nombre.lower() == color_nombre.lower()), None)
+	elif color_token:
+		color_obj = next(
+			(
+				c for c in colores_variante
+				if _normalize_color_token(c.nombre) == color_token
+				or _normalize_color_token(c.codigo_hex) == color_token
+			),
+			None,
+		)
+	if color_obj:
+		color_nombre = color_obj.nombre
+		color_hex = _normalize_hex(color_obj.codigo_hex) or color_hex
+	elif color_token:
+		# Si vino un sufijo de color que no corresponde a ningún color de la variante, no inventar una línea falsa
+		color_nombre = None
+		color_hex = None
+		if usa_stock_por_color(variante):
+			messages.error(request, "Color no disponible para este producto.")
+			return redirect(destino)
+	elif not color_nombre and len(colores_variante) == 1:
+		color_nombre = colores_variante[0].nombre
+		color_hex = _normalize_hex(colores_variante[0].codigo_hex)
 
 	if request.user.is_authenticated:
-		carrito = get_or_create_cart(request)
+		carrito = get_or_create_cart(request, vaciar_vencido=False)
+		if carrito is None:
+			messages.error(request, "Los administradores no tienen carrito.")
+			return redirect(destino)
 
-		item = carrito.items.filter(
-			variante_id=variante_id_int,
-			color_nombre=color_nombre or None,
-			color_hex=color_hex or None,
-		).first()
+		# Si el carrito venció con ítems, vaciarlo y cortar sin recrear el producto expirado
+		if vaciar_carrito_si_vencio(request, carrito):
+			return redirect(destino)
+
+		item = None
+		for item_db in carrito.items.filter(variante_id=variante_id_int).order_by('id'):
+			if _make_cart_item_key(item_db.variante_id, item_db.color_nombre, item_db.color_hex) == str(cart_key):
+				item = item_db
+				break
+		if item is None:
+			item = buscar_item_carrito(
+				carrito,
+				variante_id_int,
+				color_nombre=color_nombre,
+				color_hex=color_hex,
+			)
+
+		color_efectivo = (item.color_nombre if item else color_nombre) or None
+		variante_color = obtener_variante_color(variante, color_efectivo)
+		usa_por_color = usa_stock_por_color(variante)
+		if usa_por_color and variante_color is None:
+			messages.error(request, "Color no disponible para este producto.")
+			return redirect(destino)
+
+		if variante_color is not None:
+			cantidad_actual = cantidad_variante_en_carrito_bd(
+				carrito, variante_id_int, color_nombre=variante_color.color.nombre
+			)
+			stock_disponible_val = variante_color.stock
+		else:
+			cantidad_actual = cantidad_variante_en_carrito_bd(carrito, variante_id_int)
+			stock_disponible_val = variante.stock
+
+		if cantidad_actual + 1 > stock_disponible_val:
+			messages.error(
+				request,
+				f"No hay más stock disponible {'de este color' if color_efectivo else 'de este talle'} ({stock_disponible_val} máx.)"
+			)
+			return redirect(destino)
 
 		if item:
-			# Validar stock antes de aumentar
-			if item.cantidad + 1 > stock_disponible:
-				messages.error(request, f"No hay más stock disponible {'de este color' if color_nombre else 'de este talle'} ({stock_disponible} máx.)")
-				return redirect(next_url or reverse("home:home"))
 			item.cantidad += 1
+			item.color_nombre = color_efectivo
+			item.color_hex = _normalize_hex(item.color_hex) or color_hex
 			item.save()
 		else:
-			# Validar stock antes de crear
-			if stock_disponible < 1:
-				messages.error(request, "No hay stock disponible de este color.")
-				return redirect(next_url or reverse("home:home"))
+			if not carrito.items.exists():
+				carrito.expires_at = timezone.now() + timedelta(seconds=CART_EXPIRATION_SECONDS)
+				carrito.save(update_fields=['expires_at'])
 			carrito.items.create(
 				variante_id=variante_id_int,
 				cantidad=1,
-				color_nombre=color_nombre,
+				color_nombre=color_efectivo,
 				color_hex=color_hex,
 				precio_unitario=precio_unitario_vigente(variante),
 				precio_total=0,
 			)
 
-		# Sincronizar sesión con BD
-		carrito_final = {}
-		colores_final = {}
-		for item_db in carrito.items.all():
-			item_key = _make_cart_item_key(item_db.variante.id, item_db.color_nombre, item_db.color_hex)
-			carrito_final[item_key] = item_db.cantidad
-			colores_final[item_key] = {
-				"nombre": item_db.color_nombre,
-				"hex": item_db.color_hex,
-			}
-		request.session['carrito'] = carrito_final
-		request.session[SESSION_CART_COLORS_KEY] = colores_final
-		request.session.modified = True
-
+		sincronizar_sesion_carrito(request.session, carrito)
 		messages.success(request, "Cantidad actualizada.")
-		return redirect(next_url or reverse("home:home"))
+		return redirect(destino)
 	else:
+		variante_color = obtener_variante_color(variante, color_nombre)
+		usa_por_color = usa_stock_por_color(variante)
+		if usa_por_color and variante_color is None:
+			messages.error(request, "Color no disponible para este producto.")
+			return redirect(destino)
+
 		cart = _get_session_cart(request.session)
-		key = str(cart_key)
+		key = _make_cart_item_key(variante.id, color_nombre=color_nombre, color_hex=color_hex)
 		current_qty = cart.get(key, 0)
 
-		# Validar stock por color para usuario invitado
-		if current_qty + 1 > stock_disponible:
-			messages.error(request, f"No hay más stock disponible {'de este color' if color_nombre else 'de este talle'} ({stock_disponible} máx.)")
-			return redirect(next_url or reverse("home:home"))
+		if variante_color is not None:
+			stock_disponible_val = variante_color.stock
+			if current_qty + 1 > stock_disponible_val:
+				messages.error(request, f"No hay más stock disponible de este color ({stock_disponible_val} máx.)")
+				return redirect(destino)
+		else:
+			stock_disponible_val = variante.stock
+			total_variante_qty = sum(
+				qty for k, qty in cart.items() if _parse_cart_item_key(k)[0] == variante.id
+			)
+			if total_variante_qty + 1 > stock_disponible_val:
+				messages.error(request, f"No hay más stock disponible de este talle ({stock_disponible_val} máx.)")
+				return redirect(destino)
 
+		carrito_estaba_vacio = len(cart) == 0 or sum(cart.values()) == 0
 		cart[key] = current_qty + 1
+		cart_colors = request.session.get(SESSION_CART_COLORS_KEY)
+		if not isinstance(cart_colors, dict):
+			cart_colors = {}
+		cart_colors[key] = {
+			"nombre": color_nombre,
+			"hex": color_hex,
+		}
+		if carrito_estaba_vacio:
+			request.session[SESSION_CART_STARTED_AT_KEY] = int(timezone.now().timestamp())
+		else:
+			set_cart_started_at_if_missing(request.session)
 		request.session["carrito"] = cart
+		request.session[SESSION_CART_COLORS_KEY] = cart_colors
 		request.session.modified = True
 
-		return redirect(next_url or reverse("home:home"))
+		return redirect(destino)
 
 
 @require_POST
 def restar_producto(request):
 	cart_key = request.POST.get("cart_key") or request.POST.get("variante_id")
-	next_url = request.POST.get("next") or request.GET.get("next")
+	destino = url_segura(
+		request,
+		request.POST.get("next") or request.GET.get("next"),
+		reverse("home:home"),
+	)
+
+	if not request.user.is_authenticated and expire_cart_if_needed(request.session):
+		messages.info(request, "Tu carrito expiró luego de 1 hora y fue reiniciado.")
+		return redirect(destino)
 
 	try:
 		variante_id_int, _color_token = _parse_cart_item_key(cart_key)
@@ -879,21 +964,29 @@ def restar_producto(request):
 			raise ValueError("Producto inválido")
 	except (TypeError, ValueError):
 		messages.error(request, "Producto inválido.")
-		return redirect(next_url or reverse("home:home"))
+		return redirect(destino)
 
 	if request.user.is_authenticated:
 		carrito = get_or_create_cart(request)
-		color_data = request.session.get(SESSION_CART_COLORS_KEY, {}).get(str(cart_key), {})
-		if isinstance(color_data, str):
-			color_data = {"nombre": color_data, "hex": None}
-		color_nombre = color_data.get("nombre")
-		color_hex = color_data.get("hex")
+		if carrito is None:
+			messages.error(request, "Los administradores no tienen carrito.")
+			return redirect(destino)
 
-		item = carrito.items.filter(
-			variante_id=variante_id_int,
-			color_nombre=color_nombre or None,
-			color_hex=color_hex or None,
-		).first()
+		item = None
+		for item_db in carrito.items.filter(variante_id=variante_id_int).order_by('id'):
+			if _make_cart_item_key(item_db.variante_id, item_db.color_nombre, item_db.color_hex) == str(cart_key):
+				item = item_db
+				break
+		if item is None:
+			color_data = request.session.get(SESSION_CART_COLORS_KEY, {}).get(str(cart_key), {})
+			if isinstance(color_data, str):
+				color_data = {"nombre": color_data, "hex": None}
+			item = buscar_item_carrito(
+				carrito,
+				variante_id_int,
+				color_nombre=color_data.get("nombre"),
+				color_hex=color_data.get("hex"),
+			)
 
 		if item:
 			if item.cantidad > 1:
@@ -902,22 +995,9 @@ def restar_producto(request):
 			else:
 				item.delete()
 
-		# Sincronizar sesión con BD
-		carrito_final = {}
-		colores_final = {}
-		for item_db in carrito.items.all():
-			item_key = _make_cart_item_key(item_db.variante.id, item_db.color_nombre, item_db.color_hex)
-			carrito_final[item_key] = item_db.cantidad
-			colores_final[item_key] = {
-				"nombre": item_db.color_nombre,
-				"hex": item_db.color_hex,
-			}
-		request.session['carrito'] = carrito_final
-		request.session[SESSION_CART_COLORS_KEY] = colores_final
-		request.session.modified = True
-
+		sincronizar_sesion_carrito(request.session, carrito)
 		messages.success(request, "Cantidad actualizada.")
-		return redirect(next_url or reverse("home:home"))
+		return redirect(destino)
 	else:
 		cart = _get_session_cart(request.session)
 		key = str(cart_key)
@@ -927,10 +1007,17 @@ def restar_producto(request):
 				cart[key] -= 1
 			else:
 				del cart[key]
-		request.session["carrito"] = cart
-		request.session.modified = True
+				cart_colors = request.session.get(SESSION_CART_COLORS_KEY)
+				if isinstance(cart_colors, dict):
+					cart_colors.pop(key, None)
+					request.session[SESSION_CART_COLORS_KEY] = cart_colors
+		if cart:
+			request.session["carrito"] = cart
+			request.session.modified = True
+		else:
+			clear_cart_session(request.session)
 
-		return redirect(next_url or reverse("home:home"))
+		return redirect(destino)
 
 
 @require_POST

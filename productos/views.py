@@ -303,6 +303,36 @@ def tiene_ventas(producto=None, variante=None):
 
 # --- DECORADOR AUXILIAR ---
 from config.permisos import admin_required  # noqa: E402 (mismo decorador en todo el panel)
+from config.seguridad import url_segura  # noqa: E402
+
+FORMATOS_IMAGEN_PRODUCTO = {'JPEG', 'PNG', 'WEBP'}
+IMAGEN_PRODUCTO_MAX_MB = 15
+
+
+def validar_imagen_producto(archivo, max_mb=IMAGEN_PRODUCTO_MAX_MB):
+    """Verifica que el archivo subido sea una imagen estática JPG/PNG/WEBP real, íntegra
+    (decodificada con load(), sin SVG/HTML ni truncados) y dentro del límite de peso."""
+    from PIL import Image, UnidentifiedImageError
+
+    if (getattr(archivo, 'size', None) or 0) > max_mb * 1024 * 1024:
+        return f'La imagen no puede pesar más de {max_mb:g} MB.'
+    try:
+        archivo.seek(0)
+        with Image.open(archivo) as imagen:
+            imagen.verify()
+        archivo.seek(0)
+        with Image.open(archivo) as imagen:
+            formato = imagen.format
+            es_animada = bool(getattr(imagen, 'is_animated', False))
+            imagen.load()
+        archivo.seek(0)
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return 'Archivo no válido o dañado. Subí una imagen JPG, PNG o WEBP.'
+    if formato not in FORMATOS_IMAGEN_PRODUCTO:
+        return 'Archivo no válido. Subí una imagen JPG, PNG o WEBP.'
+    if es_animada:
+        return 'No se permiten imágenes animadas. Subí una imagen estática JPG, PNG o WEBP.'
+    return None
 
 # --- VISTAS PÚBLICAS ---
 
@@ -311,7 +341,8 @@ def detalle_producto(request, producto_id):
     Página pública de detalle de un producto.
     Muestra información completa, variantes, medidas y opción de compra.
     """
-    expire_cart_if_needed(request.session)
+    if not request.user.is_authenticated:
+        expire_cart_if_needed(request.session)
 
     producto = get_object_or_404(Producto, id=producto_id, activo=True)
     variantes = producto.variantes.filter(activa=True).select_related('talle').prefetch_related('colores', 'medidas', 'variante_colores__color')
@@ -592,8 +623,22 @@ def agregar_producto(request, subcat_id):
         # El talle se guarda con hasta 20 caracteres (en PostgreSQL uno más largo daría error 500)
         talles_largos = [t for t in talles_cargados if len(t) > TALLE_MAX]
 
-        if len(imagenes_galeria) > 5:
+        esquema_nuevo = request.FILES.get('imagen_tecnica')
+        excede_limite_galeria = len(imagenes_galeria) > 5
+        error_imagen_galeria = None
+        if not excede_limite_galeria:
+            error_imagen_galeria = next(
+                (error for img in imagenes_galeria if (error := validar_imagen_producto(img))),
+                None,
+            )
+        error_esquema = validar_imagen_producto(esquema_nuevo) if esquema_nuevo else None
+
+        if excede_limite_galeria:
             messages.error(request, "Máximo 5 imágenes de galería permitidas.")
+        elif error_imagen_galeria:
+            messages.error(request, error_imagen_galeria)
+        elif error_esquema:
+            messages.error(request, error_esquema)
         elif talles_largos:
             messages.error(request, f"El talle puede tener hasta {TALLE_MAX} caracteres: revisá «{talles_largos[0]}».")
         elif talles_repetidos:
@@ -710,8 +755,22 @@ def editar_producto(request, prod_id):
         nuevas_fotos = request.FILES.getlist('fotos_galeria')
         esquema_nuevo = request.FILES.get('imagen_tecnica')
         codigo_original = producto.codigo
-        
-        if form.is_valid():
+        excede_limite_fotos = bool(nuevas_fotos) and (producto.imagenes.count() + len(nuevas_fotos)) > 5
+        error_imagen_galeria = None
+        if not excede_limite_fotos:
+            error_imagen_galeria = next(
+                (error for img in nuevas_fotos if (error := validar_imagen_producto(img))),
+                None,
+            )
+        error_esquema = validar_imagen_producto(esquema_nuevo) if esquema_nuevo else None
+
+        if excede_limite_fotos:
+            messages.error(request, "Máximo 5 imágenes de galería permitidas por producto.")
+        elif error_imagen_galeria:
+            messages.error(request, error_imagen_galeria)
+        elif error_esquema:
+            messages.error(request, error_esquema)
+        elif form.is_valid():
             # 2. commit=False para reasignar las relaciones obligatorias
             producto_editado = form.save(commit=False)
             producto_editado.categoria = cat_segura
@@ -971,7 +1030,12 @@ def eliminar_subcategoria(request, subcat_id):
     else:
         subcategoria.delete()
         messages.success(request, "Subcategoría eliminada.")
-    return redirect(request.META.get('HTTP_REFERER', 'productos:gestion_productos'))
+    destino = url_segura(
+        request,
+        request.META.get('HTTP_REFERER'),
+        reverse('productos:gestion_productos'),
+    )
+    return redirect(destino)
 
 # --- PROVEEDORES (RESTURADO) ---
 

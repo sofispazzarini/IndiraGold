@@ -35,10 +35,21 @@ from .forms import GastoForm, ConfiguracionEnvioForm, ConfiguracionPagoForm
 from pedidos.forms import GastoForm, ConfiguracionEnvioForm, ConfiguracionPagoForm
 from .models import Gasto, Pedido, PedidoItem
 from carritos.models import Carrito, CarritoItem
-from carritos.utils import clear_cart_session, get_or_create_cart, vincular_carrito_con_usuario, get_cart_seconds_left, refrescar_precios_carrito, precio_unitario_vigente
+from carritos.utils import (
+    cantidad_variante_en_carrito_bd,
+    clear_cart_session,
+    get_or_create_cart,
+    vincular_carrito_con_usuario,
+    get_cart_seconds_left,
+    refrescar_precios_carrito,
+    precio_unitario_vigente,
+    sincronizar_sesion_carrito,
+    vaciar_carrito_si_vencio,
+)
+from config.seguridad import url_segura
 from users.models import Cliente, Direccion, direcciones_sin_duplicados
 from productos.models import Variante, Oferta
-from productos.stock import descontar_stock, reponer_stock, stock_disponible, validar_stock
+from productos.stock import descontar_stock, obtener_variante_color, reponer_stock, stock_disponible, usa_stock_por_color, validar_stock
 from .stock_pedidos import (
     descontar_stock_pedido,
     liberar_reservas_mercado_pago,
@@ -1271,13 +1282,19 @@ def confirmar_pedido(request):
     # pedidos/views.py
 
 @login_required
+@require_POST
 def eliminar_item_carrito(request, variante_id):
-    from carritos.models import CarritoItem
-    from carritos.utils import _make_cart_item_key, _parse_cart_item_key, SESSION_CART_COLORS_KEY
+    from carritos.utils import _make_cart_item_key, _parse_cart_item_key
 
     carrito = get_or_create_cart(request)
     cart_key = request.POST.get("cart_key") or str(variante_id)
-    next_url = request.POST.get("next") or request.META.get('HTTP_REFERER') or reverse('pedidos:checkout')  # sin Referer vuelve al checkout
+    destino = url_segura(
+        request,
+        request.POST.get("next") or request.META.get('HTTP_REFERER'),
+        reverse('pedidos:checkout'),
+    )
+    if carrito is None:
+        return redirect('home:home')
     variante_id_int, _color_token = _parse_cart_item_key(cart_key)
     if not variante_id_int:
         variante_id_int = int(variante_id)
@@ -1303,23 +1320,12 @@ def eliminar_item_carrito(request, variante_id):
         messages.success(request, "Producto quitado del carrito.")
 
     # Sincronizar la sesión
-    carrito_final = {}
-    colores_final = {}
-    for item_db in carrito.items.all():
-        key = _make_cart_item_key(item_db.variante.id, item_db.color_nombre, item_db.color_hex)
-        carrito_final[key] = item_db.cantidad
-        colores_final[key] = {
-            "nombre": item_db.color_nombre,
-            "hex": item_db.color_hex,
-        }
-    request.session['carrito'] = carrito_final
-    request.session[SESSION_CART_COLORS_KEY] = colores_final
-    request.session.modified = True
+    sincronizar_sesion_carrito(request.session, carrito)
 
     if not carrito.items.exists():
         messages.info(request, "No quedan productos en tu carrito.")
 
-    return redirect(next_url)
+    return redirect(destino)
 sdk = mercadopago.SDK(settings.MERCADO_PAGO_ACCESS_TOKEN)
 
 
@@ -1560,7 +1566,7 @@ def crear_pago(request):
     from django.core.cache import cache
 
     carrito = get_or_create_cart(request)
-    if carrito is None:
+    if carrito is None or not carrito.cliente_id:
         return redirect('pedidos:checkout')
     clave_bloqueo = f'crear_pago_carrito_{carrito.pk}'
     if not cache.add(clave_bloqueo, 1, timeout=120):
@@ -1568,15 +1574,36 @@ def crear_pago(request):
         return redirect('pedidos:mis_pedidos')
     try:
         with transaction.atomic():
-            Carrito.objects.select_for_update().filter(pk=carrito.pk).first()
-            return _crear_pago(request)
+            # Orden global consistente con get_or_create_cart() y vincular_carrito_con_usuario():
+            # Cliente(pk) -> Carrito(pk) -> Pedido -> Variante -> VarianteColor -> Producto.
+            cliente_bloqueado = (
+                Cliente.objects.select_for_update()
+                .filter(pk=carrito.cliente_id, user_id=request.user.pk)
+                .first()
+            )
+            carrito_bloqueado = (
+                Carrito.objects.select_for_update()
+                .filter(pk=carrito.pk, cliente_id=cliente_bloqueado.pk, activo=True)
+                .first()
+                if cliente_bloqueado is not None
+                else None
+            )
+            if carrito_bloqueado is None:
+                messages.error(request, 'Tu carrito está vacío.')
+                return redirect('pedidos:checkout')
+            return _crear_pago(request, carrito=carrito_bloqueado)
     finally:
         cache.delete(clave_bloqueo)
 
 
-def _crear_pago(request):
+def _crear_pago(request, carrito=None):
 
-    carrito = get_or_create_cart(request)
+    if carrito is None:
+        carrito = get_or_create_cart(request)
+        if carrito is None:
+            return redirect('pedidos:checkout')
+    else:
+        vaciar_carrito_si_vencio(request, carrito)
     # Antes de validar el stock: liberar las reservas vencidas y el intento anterior de pagar con
     # Mercado Pago de esta clienta (este checkout lo reemplaza), así no se bloquea con sus propias unidades
     vencer_reservas()
@@ -2131,14 +2158,39 @@ def _confirmar_pago_reservado(request, mercado_pago, pedido_id):
     return redirect('pedidos:estado_pedido', pedido_id=pedido.id)
 
 
-@transaction.atomic
 def _pago_exitoso_desde_carrito(request, mercado_pago):
     """Links de pago creados antes de la reserva de stock (referencia carrito_...): el pedido se
     crea al volver con el pago aprobado, desde el carrito."""
+    # Obtener/crear el carrito fuera de transaction.atomic() para que el bloqueo de Cliente
+    # no opere sobre un ReadView previo en MySQL InnoDB REPEATABLE READ, y con
+    # vaciar_vencido=False para no destruir un carrito vencido antes de confirmar un pago
+    # que Mercado Pago ya aprobó (sin reactivar ni extender su vencimiento).
+    carrito = get_or_create_cart(request, vaciar_vencido=False)
+    if carrito is None or not carrito.cliente_id:
+        messages.error(request, "No hay productos para procesar.")
+        return redirect('pedidos:checkout')
+    return _procesar_pago_exitoso_desde_carrito(request, mercado_pago, carrito)
 
-    carrito = get_or_create_cart(request)
-    # Carrito bloqueado: un retorno repetido de Mercado Pago espera y después ve el pago ya registrado
-    Carrito.objects.select_for_update().filter(pk=carrito.pk).first()
+
+@transaction.atomic
+def _procesar_pago_exitoso_desde_carrito(request, mercado_pago, carrito):
+    # Orden global consistente con vincular_carrito_con_usuario() y crear_pago():
+    # Cliente(pk) -> Carrito(pk). Un retorno repetido de Mercado Pago espera y ve activo=False.
+    cliente_bloqueado = (
+        Cliente.objects.select_for_update()
+        .filter(pk=carrito.cliente_id, user_id=request.user.pk)
+        .first()
+    )
+    carrito = (
+        Carrito.objects.select_for_update()
+        .filter(pk=carrito.pk, cliente_id=cliente_bloqueado.pk, activo=True)
+        .first()
+        if cliente_bloqueado is not None
+        else None
+    )
+    if carrito is None:
+        messages.error(request, "No hay productos para procesar.")
+        return redirect('pedidos:checkout')
     refrescar_precios_carrito(carrito)
 
     items = carrito.items.all().select_related(
@@ -3060,13 +3112,29 @@ def item_carrito_de_request(request, carrito, variante_id):
 def aumentar_cantidad(request, variante_id):
 
     carrito = get_or_create_cart(request)
+    if carrito is None:
+        return redirect('home:home')
 
     item = item_carrito_de_request(request, carrito, variante_id)
 
-    if item.cantidad < stock_disponible(item.variante, item.color_nombre):
+    variante_color = obtener_variante_color(item.variante, item.color_nombre)
+    if variante_color is not None:
+        cantidad_actual = cantidad_variante_en_carrito_bd(
+            carrito, item.variante_id, color_nombre=variante_color.color.nombre
+        )
+        limite_stock = variante_color.stock
+    elif usa_stock_por_color(item.variante):
+        cantidad_actual = item.cantidad
+        limite_stock = stock_disponible(item.variante, item.color_nombre)
+    else:
+        cantidad_actual = cantidad_variante_en_carrito_bd(carrito, item.variante_id)
+        limite_stock = item.variante.stock
+
+    if cantidad_actual < limite_stock:
 
         item.cantidad += 1
         item.save()
+        sincronizar_sesion_carrito(request.session, carrito)
 
     else:
 
@@ -3081,6 +3149,8 @@ def aumentar_cantidad(request, variante_id):
 def disminuir_cantidad(request, variante_id):
 
     carrito = get_or_create_cart(request)
+    if carrito is None:
+        return redirect('home:home')
 
     item = item_carrito_de_request(request, carrito, variante_id)
 
@@ -3092,6 +3162,7 @@ def disminuir_cantidad(request, variante_id):
     else:
         item.save()
 
+    sincronizar_sesion_carrito(request.session, carrito)
     return redirect('pedidos:checkout')
 
 
