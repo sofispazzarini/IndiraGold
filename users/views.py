@@ -233,7 +233,7 @@ def dashboard_admin(request):
     # El admin también tiene Cliente: no se cuenta como clienta
     total_clientes = Cliente.objects.filter(user__is_superuser=False).count()
     total_categorias = Categoria.objects.count()
-    total_productos = Producto.objects.count()
+    total_productos = Producto.objects.filter(archivado=False).count()
     pedidos_activos = Pedido.objects.exclude(estado__in=['entregado', 'cancelado', 'vencido']).count()
 
     # Pedidos por estado
@@ -280,7 +280,7 @@ def dashboard_admin(request):
             'icono': 'person-plus',
             'texto': format_html('Nueva clienta: <strong>{}</strong>', nombre_cliente(cliente)),
         }))
-    for producto in Producto.objects.order_by('-created_at')[:6]:
+    for producto in Producto.objects.filter(archivado=False).order_by('-created_at')[:6]:
         eventos.append((producto.created_at, {
             'tipo': 'new-product',
             'icono': 'box-seam',
