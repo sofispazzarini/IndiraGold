@@ -6,13 +6,14 @@
                 <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
             </div>
             <div class="modal-body px-4">
-                <p class="text-muted">Esta acción no se puede deshacer. Se eliminarán todos los datos técnicos y las variantes de stock de <strong>{{ producto.nombre }}</strong>.</p>
+                <p class="text-muted"><strong>{{ producto.nombre }}</strong> se quita del catálogo y se borran sus fotos. Esto no se puede deshacer.</p>
+                <p class="text-muted mb-0">Si tuvo ventas, esas ventas quedan guardadas en el historial y en las estadísticas.</p>
             </div>
             <div class="modal-footer border-0 pb-4 px-4">
                 <button type="button" class="btn btn-light rounded-pill px-4" data-bs-dismiss="modal">Cancelar</button>
                 <form action="{% url 'productos:eliminar_producto' producto.id %}" method="post">
                     {% csrf_token %}
-                    <button type="submit" class="btn btn-danger rounded-pill px-4">Sí, eliminar definitivamente</button>
+                    <button type="submit" class="btn btn-danger rounded-pill px-4">Sí, eliminar</button>
                 </form>
             </div>
         </div>

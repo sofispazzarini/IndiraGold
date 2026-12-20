@@ -30,6 +30,7 @@ from django.db.models import Q, Sum
 from decimal import Decimal, InvalidOperation
 from django.utils import timezone
 from pedidos.templatetags.moneda import pesos_numero
+from .imagenes import borrar_archivos_al_confirmar
 from .stock import repartir_stock_en_colores, sincronizar_stock_variante, usa_stock_por_color
 from carritos.utils import (
     get_or_create_cart,
@@ -558,7 +559,7 @@ def lista_subcategorias(request, categoria_id):
 def productos_por_subcategoria(request, subcat_id):
     subcategoria = get_object_or_404(Subcategoria, id=subcat_id)
     categoria = subcategoria.categoria 
-    productos = Producto.objects.filter(subcategoria=subcategoria).order_by('-id')
+    productos = Producto.objects.filter(subcategoria=subcategoria, archivado=False).order_by('-id')
     return render(request, 'productos/productos_por_subcategoria.html', {
         'subcategoria': subcategoria,
         'categoria': categoria,
@@ -698,7 +699,7 @@ def agregar_producto(request, subcat_id):
 
 @admin_required
 def editar_producto(request, prod_id):
-    producto = get_object_or_404(Producto, id=prod_id)
+    producto = get_object_or_404(Producto, id=prod_id, archivado=False)
     
     # 1. SEGURIDAD: Guardamos las relaciones en variables locales.
     # Esto evita el error "RelatedObjectDoesNotExist" al procesar el POST.
@@ -787,7 +788,9 @@ def eliminar_foto_galeria(request, foto_id):
     """
     foto = get_object_or_404(ImagenProducto, id=foto_id)
     producto_id = foto.producto.id
-    foto.delete()
+    with transaction.atomic():
+        borrar_archivos_al_confirmar([foto.imagen])
+        foto.delete()
     messages.success(request, "Foto eliminada de la galería.")
     return redirect('productos:editar_producto', prod_id=producto_id)
 @admin_required
@@ -810,23 +813,41 @@ def eliminar_esquema_tecnico(request, prod_id):
 @admin_required
 @require_POST
 def eliminar_producto(request, prod_id):
-    producto = get_object_or_404(Producto, id=prod_id)
+    producto = get_object_or_404(Producto, id=prod_id, archivado=False)
     subcat_id = producto.subcategoria.id if producto.subcategoria else None
-    if tiene_ventas(producto=producto):
-        # Borrarlo eliminaría ítems de pedidos y ventas ya hechos: se desactiva en su lugar
-        producto.activo = False
-        producto.save(update_fields=['activo'])
-        messages.warning(
-            request,
-            f'"{producto.nombre}" tiene ventas registradas, así que no se puede borrar sin perder '
-            'el historial. Lo desactivamos: ya no aparece en la tienda y podés reactivarlo desde Editar producto.'
-        )
-    else:
-        producto.delete()
-        messages.success(request, 'Producto eliminado correctamente.')
+    with transaction.atomic():
+        fotos = list(producto.imagenes.all())
+        borrar_archivos_al_confirmar([foto.imagen for foto in fotos] + [producto.imagen_tecnica])
+        if tiene_ventas(producto=producto):
+            # Borrarlo eliminaría ítems de pedidos y ventas ya hechos: se archiva. Sale del panel
+            # y de la tienda y pierde sus fotos, pero las ventas y las estadísticas no cambian.
+            archivar_producto(producto)
+            messages.success(
+                request,
+                f'"{producto.nombre}" se eliminó del catálogo. Sus ventas siguen en el historial y en las estadísticas.'
+            )
+        else:
+            producto.delete()
+            messages.success(request, 'Producto eliminado correctamente.')
     if subcat_id:
         return redirect('productos:productos_por_subcategoria', subcat_id=subcat_id)
     return redirect('productos:gestion_productos')
+
+
+def archivar_producto(producto):
+    """Deja el producto archivado: sin fotos, fuera de carritos, ordenamientos y ofertas.
+    Los archivos de las fotos los borra quien llama (borrar_archivos_al_confirmar)."""
+    from carritos.models import CarritoItem
+
+    producto.imagenes.all().delete()
+    producto.imagen_tecnica = None
+    producto.activo = False
+    producto.archivado = True
+    producto.archivado_en = timezone.now()
+    producto.save(update_fields=['imagen_tecnica', 'activo', 'archivado', 'archivado_en'])
+    CarritoItem.objects.filter(variante__producto=producto).delete()
+    CategoriaOrdenProducto.objects.filter(producto=producto).delete()
+    producto.ofertas.clear()
 
 # --- VARIANTES ---
 
@@ -1094,7 +1115,7 @@ def gestion_medidas(request):
 
 @admin_required
 def obtener_detalle_producto_ajax(request, producto_id):
-    producto = get_object_or_404(Producto, id=producto_id)
+    producto = get_object_or_404(Producto, id=producto_id, archivado=False)
     from .imagenes import url_imagen
     imagenes = [{'url': url_imagen(img.imagen, 1600)} for img in producto.imagenes.all()]
     if not imagenes:
@@ -1317,7 +1338,7 @@ def editar_variante(request, variante_id):
 
 @admin_required
 def agregar_variante(request, producto_id):
-    producto = get_object_or_404(Producto, id=producto_id)
+    producto = get_object_or_404(Producto, id=producto_id, archivado=False)
 
     if request.method == 'POST':
         talle_nombre = request.POST.get('talle_nombre', '').strip() or 'Sin talle'
@@ -1417,7 +1438,7 @@ def variante_color_qr(request, vc_id):
 @admin_required
 def producto_qrs_impresion(request, producto_id):
     """Vista de impresión masiva de todos los QRs de un producto."""
-    producto = get_object_or_404(Producto, id=producto_id)
+    producto = get_object_or_404(Producto, id=producto_id, archivado=False)
     volver_url = reverse('productos:gestion_productos')
     if producto.subcategoria_id:
         volver_url = f"{reverse('productos:productos_por_subcategoria', args=[producto.subcategoria_id])}?preview={producto.id}"
@@ -1652,7 +1673,7 @@ def gestionar_productos_categoria_orden(request, cat_id):
         producto_id = request.POST.get('producto_id')
 
         if action == 'agregar' and producto_id:
-            producto = get_object_or_404(Producto, id=producto_id)
+            producto = get_object_or_404(Producto, id=producto_id, archivado=False)
             CategoriaOrdenProducto.objects.get_or_create(
                 categoria_orden=categoria,
                 producto=producto
