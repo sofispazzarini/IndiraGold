@@ -24,6 +24,7 @@ from .models import (
     PlanCuotasMercadoPago,
     OpcionEnvioFlex,
     Cambio,
+    CambioLinea,
     NotaCredito,
     NotaCreditoItem,
 )
@@ -38,7 +39,9 @@ from carritos.models import Carrito, CarritoItem
 from carritos.utils import clear_cart_session, get_or_create_cart, vincular_carrito_con_usuario, get_cart_seconds_left, refrescar_precios_carrito, precio_unitario_vigente
 from users.models import Cliente, Direccion, direcciones_sin_duplicados
 from productos.models import Variante, Oferta
-from productos.stock import descontar_stock, reponer_stock, stock_disponible, validar_stock
+from productos.stock import (
+    descontar_stock, descontar_stock_lineas, reponer_stock, reponer_stock_lineas, stock_disponible, validar_stock,
+)
 from .stock_pedidos import (
     descontar_stock_pedido,
     liberar_reservas_mercado_pago,
@@ -3715,6 +3718,9 @@ def detalle_venta_local(request, venta_id):
 
             'precio_unitario': float(item.precio_unitario),
 
+            # Lo que pagó por unidad con el descuento del medio de pago: es lo que vale en un cambio
+            'precio_cambio': float(precio_con_descuento_pago(item.precio_unitario, venta.descuento_pago_porcentaje)),
+
             'subtotal': float(item.subtotal),
 
             # Unidades que todavía se pueden cambiar (lo comprado menos lo ya cambiado)
@@ -3724,25 +3730,10 @@ def detalle_venta_local(request, venta_id):
 
     # Cambios registrados de la venta y notas de crédito que generaron
     data['cambio_url'] = reverse('pedidos:registrar_cambio_venta_local', args=[venta.id])
-    data['cambios'] = [
-        {
-            'fecha': timezone.localtime(cambio.fecha).strftime('%d/%m/%Y %H:%M'),
-            'devuelto': describir_producto_cambio(cambio.producto_devuelto, cambio.variante_devuelta, cambio.color_devuelto),
-            'cantidad_devuelta': cambio.cantidad_devuelta,
-            'entregado': describir_producto_cambio(cambio.producto_entregado, cambio.variante_entregada, cambio.color_entregado),
-            'cantidad_entregada': cambio.cantidad_entregada,
-            'diferencia': float(cambio.diferencia) if cambio.diferencia is not None else None,
-            'usuario': (
-                (cambio.registrado_por.get_full_name() or cambio.registrado_por.username)
-                if cambio.registrado_por else ''
-            ),
-            'motivo': cambio.motivo,
-        }
-        for cambio in venta.cambios.select_related(
-            'producto_devuelto', 'variante_devuelta__talle', 'producto_entregado',
-            'variante_entregada__talle', 'registrado_por',
-        ).order_by('-fecha', '-id')
-    ]
+    data['cambios'] = [historial_cambio_venta(cambio) for cambio in venta.cambios.select_related(
+        'producto_devuelto', 'variante_devuelta__talle', 'producto_entregado',
+        'variante_entregada__talle', 'registrado_por',
+    ).prefetch_related('lineas__producto', 'lineas__variante__talle').order_by('-fecha', '-id')]
     data['notas_credito'] = [
         {
             'fecha': timezone.localtime(nota.fecha_creacion).strftime('%d/%m/%Y'),
@@ -3754,6 +3745,39 @@ def detalle_venta_local(request, venta_id):
     ]
 
     return JsonResponse(data)
+
+
+def historial_cambio_venta(cambio):
+    """Un cambio registrado para el detalle de la venta: sus prendas de cada lado. Los cambios
+    anteriores a CambioLinea guardaban una sola prenda por lado en el propio Cambio."""
+    lineas = list(cambio.lineas.all())
+    if lineas:
+        def prendas(lado):
+            return [
+                {'descripcion': describir_producto_cambio(l.producto, l.variante, l.color), 'cantidad': l.cantidad}
+                for l in lineas if l.lado == lado
+            ]
+        devueltos, entregados = prendas('devuelto'), prendas('entregado')
+    else:
+        devueltos = [{
+            'descripcion': describir_producto_cambio(cambio.producto_devuelto, cambio.variante_devuelta, cambio.color_devuelto),
+            'cantidad': cambio.cantidad_devuelta,
+        }]
+        entregados = [{
+            'descripcion': describir_producto_cambio(cambio.producto_entregado, cambio.variante_entregada, cambio.color_entregado),
+            'cantidad': cambio.cantidad_entregada,
+        }]
+    return {
+        'fecha': timezone.localtime(cambio.fecha).strftime('%d/%m/%Y %H:%M'),
+        'devueltos': devueltos,
+        'entregados': entregados,
+        'diferencia': float(cambio.diferencia) if cambio.diferencia is not None else None,
+        'usuario': (
+            (cambio.registrado_por.get_full_name() or cambio.registrado_por.username)
+            if cambio.registrado_por else ''
+        ),
+        'motivo': cambio.motivo,
+    }
 
 
 def contexto_ticket_venta(venta):
@@ -4404,8 +4428,13 @@ def registrar_cambio(request, pedido_id):
                 )
                 return redirect('pedidos:detalle_pedido', pedido_id=pedido.id)
 
-            # Diferencia de precio: lo que vale hoy lo entregado contra lo que se pagó por lo devuelto
-            diferencia = precio_unitario_vigente(variante_entregada) - item_devuelto.precio_unitario
+            # Diferencia de precio: lo que vale hoy lo entregado contra lo que se pagó por lo devuelto,
+            # los dos con el descuento del medio de pago del pedido (transferencia, efectivo)
+            porcentaje = pedido.descuento_pago_porcentaje or Decimal('0')
+            diferencia = (
+                precio_con_descuento_pago(precio_unitario_vigente(variante_entregada), porcentaje)
+                - precio_con_descuento_pago(item_devuelto.precio_unitario, porcentaje)
+            )
             detalle_diferencia = ''
 
             try:
@@ -4475,11 +4504,18 @@ def unidades_cambiables_venta(item):
         for linea in item.venta.items.select_related('variante').filter(variante_id=item.variante_id)
         if color_item_venta(linea).lower() == color.lower()
     )
+    # Cambios anteriores (una prenda por cambio, en el propio Cambio) y actuales (CambioLinea)
     cambiadas = Cambio.objects.filter(
         venta_local_id=item.venta_id,
         variante_devuelta_id=item.variante_id,
         color_devuelto__iexact=color,
     ).aggregate(total=Sum('cantidad_devuelta'))['total'] or 0
+    cambiadas += CambioLinea.objects.filter(
+        cambio__venta_local_id=item.venta_id,
+        lado='devuelto',
+        variante_id=item.variante_id,
+        color__iexact=color,
+    ).aggregate(total=Sum('cantidad'))['total'] or 0
     return max(compradas - cambiadas, 0)
 
 
@@ -4492,52 +4528,124 @@ def leer_cantidad(valor):
     return cantidad if cantidad >= 1 else None
 
 
+MAXIMO_LINEAS_CAMBIO = 30
+
+
+def precio_con_descuento_pago(precio, porcentaje):
+    """Precio unitario con el descuento del medio de pago de la compra original (transferencia,
+    efectivo). Con tarjeta o Mercado Pago el porcentaje es 0 y queda el precio de lista."""
+    porcentaje = Decimal(str(porcentaje or 0))
+    return monto_decimal(Decimal(str(precio)) * (Decimal('100') - porcentaje) / Decimal('100'))
+
+
+def lineas_pedidas_cambio(datos, lista, campo, campo_cantidad):
+    """Prendas pedidas de un lado del cambio: la lista nueva ([{campo, cantidad}]) o, si no viene,
+    los campos sueltos de una sola prenda que mandaban las pantallas anteriores."""
+    lineas = datos.get(lista)
+    if lineas is None:
+        lineas = [{campo: datos.get(campo), 'cantidad': datos.get(campo_cantidad)}] if datos.get(campo) else []
+    if not isinstance(lineas, list) or not all(isinstance(linea, dict) for linea in lineas):
+        raise ValueError('Formato de datos inválido.')
+    if len(lineas) > MAXIMO_LINEAS_CAMBIO:
+        raise ValueError(f'Se pueden cargar hasta {MAXIMO_LINEAS_CAMBIO} prendas de cada lado.')
+    return lineas
+
+
 def preparar_cambio_venta(venta, datos):
     """Valida un cambio de la venta presencial y calcula sus importes en el servidor: los precios
-    nunca vienen del navegador y el producto devuelto tiene que ser de esta venta. No guarda nada.
-    Lanza ValueError con un mensaje para mostrar."""
-    item_id = str(datos.get('item_id') or '').strip()
-    item = venta.items.select_related('producto', 'variante__producto', 'variante__talle').filter(
-        id=item_id if item_id.isdigit() else None
-    ).first()
-    if not item:
+    nunca vienen del navegador y lo devuelto tiene que ser de esta venta. Puede haber varias prendas
+    de cada lado (deja un short y se lleva dos remeras). Todo va con el descuento del medio de pago
+    de la venta original: lo devuelto a lo que se pagó y lo entregado al precio de hoy.
+    No guarda nada. Lanza ValueError con un mensaje para mostrar."""
+    porcentaje = venta.descuento_pago_porcentaje or Decimal('0')
+
+    # Lo que devuelve: ítems de esta venta (las líneas repetidas del mismo ítem se suman)
+    devueltos = {}
+    for linea in lineas_pedidas_cambio(datos, 'devueltos', 'item_id', 'cantidad_devuelta'):
+        item_id = str(linea.get('item_id') or '').strip()
+        item = venta.items.select_related('producto', 'variante__producto', 'variante__talle').filter(
+            id=item_id if item_id.isdigit() else None
+        ).first()
+        if not item:
+            raise ValueError('Elegí un producto de esta venta para devolver.')
+        cantidad = leer_cantidad(linea.get('cantidad'))
+        if not cantidad:
+            raise ValueError('Las cantidades tienen que ser números enteros mayores a cero.')
+        if item.id in devueltos:
+            devueltos[item.id]['cantidad'] += cantidad
+        else:
+            devueltos[item.id] = {
+                'item': item,
+                'producto': item.producto,
+                'variante': item.variante,
+                'color': color_item_venta(item),
+                'cantidad': cantidad,
+                'precio_lista': monto_decimal(item.precio_unitario),
+                'precio': precio_con_descuento_pago(item.precio_unitario, porcentaje),
+            }
+    if not devueltos:
         raise ValueError('Elegí un producto de esta venta para devolver.')
 
-    cantidad_devuelta = leer_cantidad(datos.get('cantidad_devuelta'))
-    cantidad_entregada = leer_cantidad(datos.get('cantidad_entregada'))
-    if not cantidad_devuelta or not cantidad_entregada:
-        raise ValueError('Las cantidades tienen que ser números enteros mayores a cero.')
+    # Las unidades cambiables se cuentan por talle y color (pueden venir de varias líneas de la venta)
+    por_talle_color = {}
+    for devuelto in devueltos.values():
+        clave = (devuelto['variante'].id, devuelto['color'].lower())
+        grupo = por_talle_color.setdefault(clave, {'item': devuelto['item'], 'cantidad': 0})
+        grupo['cantidad'] += devuelto['cantidad']
+    for grupo in por_talle_color.values():
+        cambiables = unidades_cambiables_venta(grupo['item'])
+        if grupo['cantidad'] > cambiables:
+            item = grupo['item']
+            raise ValueError(
+                f'De {item.producto.nombre} (talle {item.variante.talle.nombre}) se pueden cambiar como '
+                f'máximo {cambiables} unidad(es).'
+            )
 
-    cambiables = unidades_cambiables_venta(item)
-    if cantidad_devuelta > cambiables:
-        raise ValueError(
-            f'De {item.producto.nombre} (talle {item.variante.talle.nombre}) se pueden cambiar como '
-            f'máximo {cambiables} unidad(es).'
-        )
-
-    # Entregado: "<variante_id>|<color>" (color vacío si el talle no usa stock por color)
-    variante_id, _, color_pedido = str(datos.get('variante_entregada') or '').partition('|')
-    variante_entregada = Variante.objects.select_related('producto', 'talle').filter(
-        pk=variante_id if variante_id.isdigit() else None,
-        activa=True,
-    ).first()
-    if not variante_entregada:
+    # Lo que se lleva: "<variante_id>|<color>" (color vacío si el talle no usa stock por color)
+    pedidos_entregados = {}
+    for linea in lineas_pedidas_cambio(datos, 'entregados', 'variante_entregada', 'cantidad_entregada'):
+        variante_id, _, color_pedido = str(linea.get('variante_entregada') or '').partition('|')
+        variante = Variante.objects.select_related('producto', 'talle').filter(
+            pk=variante_id if variante_id.isdigit() else None,
+            activa=True,
+        ).first()
+        if not variante:
+            raise ValueError('Elegí el producto que se lleva el cliente.')
+        cantidad = leer_cantidad(linea.get('cantidad'))
+        if not cantidad:
+            raise ValueError('Las cantidades tienen que ser números enteros mayores a cero.')
+        clave = (variante.id, color_pedido.strip().lower())
+        if clave in pedidos_entregados:
+            pedidos_entregados[clave]['cantidad'] += cantidad
+        else:
+            pedidos_entregados[clave] = {'variante': variante, 'color_pedido': color_pedido.strip(), 'cantidad': cantidad}
+    if not pedidos_entregados:
         raise ValueError('Elegí el producto que se lleva el cliente.')
-    variante_color = validar_stock(variante_entregada, cantidad_entregada, color_pedido.strip() or None)
 
-    # Mismo criterio que los cambios online: lo entregado al precio de hoy, lo devuelto a lo que se pagó
-    precio_devuelto = monto_decimal(item.precio_unitario)
-    precio_entregado = monto_decimal(precio_unitario_vigente(variante_entregada))
+    entregados = []
+    for pedido in pedidos_entregados.values():
+        variante = pedido['variante']
+        variante_color = validar_stock(variante, pedido['cantidad'], pedido['color_pedido'] or None)
+        precio_lista = monto_decimal(precio_unitario_vigente(variante))
+        entregados.append({
+            'producto': variante.producto,
+            'variante': variante,
+            'color': variante_color.color.nombre if variante_color else '',
+            'cantidad': pedido['cantidad'],
+            'precio_lista': precio_lista,
+            'precio': precio_con_descuento_pago(precio_lista, porcentaje),
+        })
+
+    devueltos = list(devueltos.values())
+    total_devuelto = sum((d['precio'] * d['cantidad'] for d in devueltos), Decimal('0.00'))
+    total_entregado = sum((e['precio'] * e['cantidad'] for e in entregados), Decimal('0.00'))
     return {
-        'item': item,
-        'cantidad_devuelta': cantidad_devuelta,
-        'color_devuelto': color_item_venta(item),
-        'precio_devuelto': precio_devuelto,
-        'variante_entregada': variante_entregada,
-        'cantidad_entregada': cantidad_entregada,
-        'color_entregado': variante_color.color.nombre if variante_color else '',
-        'precio_entregado': precio_entregado,
-        'diferencia': precio_entregado * cantidad_entregada - precio_devuelto * cantidad_devuelta,
+        'devueltos': devueltos,
+        'entregados': entregados,
+        'porcentaje': porcentaje,
+        'total_devuelto': total_devuelto,
+        'total_entregado': total_entregado,
+        'diferencia': total_entregado - total_devuelto,
         'motivo': str(datos.get('motivo') or '').strip()[:500],
     }
 
@@ -4559,21 +4667,35 @@ def detalle_diferencia_cambio(diferencia, registrado=False):
     return 'Sin diferencia de precio.'
 
 
-def resumen_cambio_venta(cambio):
-    def lado(producto, variante, color, cantidad, precio):
+def texto_descuento_cambio(venta, porcentaje):
+    """Aclaración de por qué los precios del cambio no son los de lista (vacía si no hay descuento)."""
+    if not porcentaje:
+        return ''
+    medio = venta.get_metodo_pago_display().lower()
+    return (
+        f'Precios con {porcentaje.normalize():f}% de descuento por {medio}, el medio de pago de la venta: '
+        'lo que devuelve, a lo que pagó; lo que se lleva, al precio de hoy.'
+    )
+
+
+def resumen_cambio_venta(venta, cambio):
+    def lado(linea):
         return {
-            'descripcion': describir_producto_cambio(producto, variante, color),
-            'cantidad': cantidad,
-            'precio_unitario': str(precio),
-            'subtotal': str(precio * cantidad),
+            'descripcion': describir_producto_cambio(linea['producto'], linea['variante'], linea['color']),
+            'cantidad': linea['cantidad'],
+            'precio_lista': str(linea['precio_lista']),
+            'precio_unitario': str(linea['precio']),
+            'subtotal': str(linea['precio'] * linea['cantidad']),
         }
 
     diferencia = cambio['diferencia']
     return {
-        'devuelto': lado(cambio['item'].producto, cambio['item'].variante, cambio['color_devuelto'],
-                         cambio['cantidad_devuelta'], cambio['precio_devuelto']),
-        'entregado': lado(cambio['variante_entregada'].producto, cambio['variante_entregada'],
-                          cambio['color_entregado'], cambio['cantidad_entregada'], cambio['precio_entregado']),
+        'devueltos': [lado(linea) for linea in cambio['devueltos']],
+        'entregados': [lado(linea) for linea in cambio['entregados']],
+        'total_devuelto': str(cambio['total_devuelto']),
+        'total_entregado': str(cambio['total_entregado']),
+        'descuento_porcentaje': str(cambio['porcentaje']),
+        'descuento_texto': texto_descuento_cambio(venta, cambio['porcentaje']),
         'diferencia': str(diferencia),
         'resultado': 'cobrar' if diferencia > 0 else ('nota_credito' if diferencia < 0 else 'sin_diferencia'),
         'detalle': detalle_diferencia_cambio(diferencia),
@@ -4611,7 +4733,7 @@ def registrar_cambio_venta_local(request, venta_id):
             'success': True,
             'confirmado': False,
             'operacion_id': uuid.uuid4().hex,
-            'resumen': resumen_cambio_venta(cambio),
+            'resumen': resumen_cambio_venta(venta, cambio),
         })
 
     operacion_id = str(datos.get('operacion_id') or '').strip()
@@ -4636,13 +4758,15 @@ def registrar_cambio_venta_local(request, venta_id):
                 return JsonResponse(respuesta_repetida)
 
             cambio = preparar_cambio_venta(venta, datos)
-            item = cambio['item']
-            entregada = cambio['variante_entregada']
 
-            # Primero sale lo que se lleva el cliente (si no alcanza el stock no se registra nada) y
-            # después vuelve al stock lo devuelto, en su talle y color
-            descontar_stock(entregada, cambio['cantidad_entregada'], cambio['color_entregado'] or None)
-            reponer_stock(item.variante, cambio['cantidad_devuelta'], cambio['color_devuelto'] or None)
+            # Primero sale lo que se lleva el cliente (si no alcanza el stock de alguna prenda no se
+            # registra nada) y después vuelve al stock lo devuelto, en su talle y color
+            descontar_stock_lineas(
+                (e['variante'], e['cantidad'], e['color'] or None) for e in cambio['entregados']
+            )
+            reponer_stock_lineas(
+                (d['variante'], d['cantidad'], d['color'] or None) for d in cambio['devueltos']
+            )
 
             diferencia = cambio['diferencia']
             if diferencia > 0:
@@ -4659,28 +4783,36 @@ def registrar_cambio_venta_local(request, venta_id):
                     venta_local=venta,
                     monto=-diferencia,
                     motivo=(
-                        f'Diferencia a favor por cambio de {item.producto.nombre} por '
-                        f'{entregada.producto.nombre} (venta #{venta.id})'
+                        f'Diferencia a favor por cambio de '
+                        f'{", ".join(d["producto"].nombre for d in cambio["devueltos"])} por '
+                        f'{", ".join(e["producto"].nombre for e in cambio["entregados"])} (venta #{venta.id})'
                     ),
                 )
 
-            Cambio.objects.create(
+            # Las prendas van en CambioLinea; el Cambio guarda el total de unidades de cada lado
+            registro = Cambio.objects.create(
                 venta_local=venta,
-                producto_devuelto=item.producto,
-                variante_devuelta=item.variante,
-                cantidad_devuelta=cambio['cantidad_devuelta'],
-                color_devuelto=cambio['color_devuelto'],
-                producto_entregado=entregada.producto,
-                variante_entregada=entregada,
-                cantidad_entregada=cambio['cantidad_entregada'],
-                color_entregado=cambio['color_entregado'],
+                cantidad_devuelta=sum(d['cantidad'] for d in cambio['devueltos']),
+                cantidad_entregada=sum(e['cantidad'] for e in cambio['entregados']),
                 motivo=cambio['motivo'],
-                precio_devuelto=cambio['precio_devuelto'],
-                precio_entregado=cambio['precio_entregado'],
                 diferencia=diferencia,
                 registrado_por=request.user,
                 operacion_id=operacion_id,
             )
+            CambioLinea.objects.bulk_create([
+                CambioLinea(
+                    cambio=registro,
+                    lado=lado,
+                    producto=linea['producto'],
+                    variante=linea['variante'],
+                    color=linea['color'],
+                    cantidad=linea['cantidad'],
+                    precio_lista=linea['precio_lista'],
+                    precio_unitario=linea['precio'],
+                )
+                for lado, lineas in (('devuelto', cambio['devueltos']), ('entregado', cambio['entregados']))
+                for linea in lineas
+            ])
     except ValueError as error:
         return JsonResponse({'success': False, 'error': str(error)}, status=400)
     except IntegrityError:

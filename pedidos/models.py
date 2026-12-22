@@ -805,6 +805,35 @@ class Cambio(models.Model):
         return f"Cambio #{self.pk} - {self.fecha.strftime('%d/%m/%Y')}"
 
 
+class CambioLinea(models.Model):
+    """Una prenda de un cambio de venta presencial: algo que devuelve el cliente o algo que se lleva.
+    Los cambios de ventas presenciales guardan acá todas sus prendas (pueden ser varias de cada lado)
+    y dejan vacíos los campos de producto del Cambio, que usan los cambios online y los anteriores."""
+    LADOS = (
+        ('devuelto', 'Devuelto'),
+        ('entregado', 'Entregado'),
+    )
+
+    cambio = models.ForeignKey(Cambio, on_delete=models.CASCADE, related_name='lineas')
+    lado = models.CharField(max_length=10, choices=LADOS)
+    producto = models.ForeignKey(Producto, on_delete=models.SET_NULL, null=True, related_name='+')
+    variante = models.ForeignKey(Variante, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    color = models.CharField(max_length=100, blank=True, default='')
+    cantidad = models.PositiveIntegerField()
+    # Precio unitario de lista (lo devuelto: el de la venta; lo entregado: el vigente al cambiar) y el
+    # que se usó en el cambio, con el descuento del medio de pago de la venta original
+    precio_lista = models.DecimalField(max_digits=10, decimal_places=2)
+    precio_unitario = models.DecimalField(max_digits=10, decimal_places=2)
+
+    class Meta:
+        verbose_name = 'Prenda del cambio'
+        verbose_name_plural = 'Prendas del cambio'
+        ordering = ['id']
+
+    def __str__(self):
+        return f'{self.get_lado_display()}: {self.cantidad} × {self.producto or "Producto eliminado"}'
+
+
 class NotaCredito(models.Model):
     ESTADO_CHOICES = [
         ('vigente', 'Vigente'),

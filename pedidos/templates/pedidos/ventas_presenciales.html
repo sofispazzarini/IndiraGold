@@ -3341,8 +3341,8 @@ async function abrirDetalleVenta(ventaId){
                     html += `
                         <div class="rounded-4 p-3 mb-2" style="background:#faf7f2;">
                             <small class="text-muted">${escHtml(c.fecha)}${c.usuario ? ` · ${escHtml(c.usuario)}` : ''}</small>
-                            <div class="small"><i class="bi bi-arrow-return-left me-1"></i>Devuelve ${escHtml(c.cantidad_devuelta)} × ${escHtml(c.devuelto)}</div>
-                            <div class="small"><i class="bi bi-arrow-right me-1"></i>Se lleva ${escHtml(c.cantidad_entregada)} × ${escHtml(c.entregado)}</div>
+                            ${(c.devueltos || []).map(p => `<div class="small"><i class="bi bi-arrow-return-left me-1"></i>Devuelve ${escHtml(p.cantidad)} × ${escHtml(p.descripcion)}</div>`).join('')}
+                            ${(c.entregados || []).map(p => `<div class="small"><i class="bi bi-arrow-right me-1"></i>Se lleva ${escHtml(p.cantidad)} × ${escHtml(p.descripcion)}</div>`).join('')}
                             ${diferencia ? `<div class="small fw-bold">${escHtml(diferencia)}</div>` : ''}
                             ${c.motivo ? `<small class="text-muted fst-italic">${escHtml(c.motivo)}</small>` : ''}
                         </div>
@@ -3508,63 +3508,114 @@ async function abrirFormularioCambio(ventaId){
     const data = window.detalleVentaActual || {}
     if(!caja || !data.cambio_url) return
     cambioVentaRevisado = null
+    cambioVariantesConStock = null
     caja.classList.remove('d-none')
+    const descuento = Number(data.descuento_pago_porcentaje) || 0
     caja.innerHTML = `
         <div class="rounded-4 p-3" style="background:#faf7f2;">
             <div class="fw-bold mb-3"><i class="bi bi-arrow-left-right me-1"></i> Registrar cambio</div>
-            <label class="form-label small fw-bold" for="cambio-item">Producto que devuelve el cliente</label>
-            <select id="cambio-item" class="form-select rounded-pill mb-2 campo-cambio"></select>
-            <label class="form-label small fw-bold" for="cambio-cantidad-devuelta">Cantidad que devuelve</label>
-            <input id="cambio-cantidad-devuelta" type="number" min="1" step="1" value="1" class="form-control rounded-pill mb-3 campo-cambio">
-            <label class="form-label small fw-bold" for="cambio-variante">Producto que se lleva (talle y color con stock)</label>
-            <select id="cambio-variante" class="form-select rounded-pill mb-2 campo-cambio"></select>
-            <label class="form-label small fw-bold" for="cambio-cantidad-entregada">Cantidad que se lleva</label>
-            <input id="cambio-cantidad-entregada" type="number" min="1" step="1" value="1" class="form-control rounded-pill mb-3 campo-cambio">
-            <label class="form-label small fw-bold" for="cambio-motivo">Motivo (opcional)</label>
+            ${descuento ? `<div class="small text-muted mb-3"><i class="bi bi-info-circle me-1"></i>La venta tuvo ${escHtml(descuento)}% de descuento por ${escHtml(String(data.metodo_pago || '').toLowerCase())}: lo que devuelve y lo que se lleva van con ese descuento.</div>` : ''}
+            <div class="form-label small fw-bold">Lo que devuelve el cliente</div>
+            <div id="cambio-devueltos"></div>
+            <button type="button" class="btn btn-sm btn-outline-dark rounded-pill mb-3 campo-cambio" onclick="agregarFilaCambio('devuelto')">
+                <i class="bi bi-plus-lg me-1"></i>Agregar otra prenda que devuelve
+            </button>
+            <div class="form-label small fw-bold">Lo que se lleva (talle y color con stock)</div>
+            <div id="cambio-entregados"></div>
+            <button type="button" class="btn btn-sm btn-outline-dark rounded-pill mb-3 campo-cambio" onclick="agregarFilaCambio('entregado')">
+                <i class="bi bi-plus-lg me-1"></i>Agregar otra prenda que se lleva
+            </button>
+            <label class="form-label small fw-bold d-block" for="cambio-motivo">Motivo (opcional)</label>
             <textarea id="cambio-motivo" class="form-control mb-3 campo-cambio" rows="2" maxlength="500" style="border-radius:14px;"></textarea>
             <div id="cambio-error" class="alert alert-danger d-none rounded-4 py-2 small"></div>
             <div id="cambio-resumen"></div>
             <div class="d-flex flex-wrap gap-2 justify-content-end" id="cambio-acciones"></div>
         </div>
     `
-
-    // Productos de esta venta: solo los que todavía tienen unidades para cambiar
-    const selectItem = document.getElementById('cambio-item')
-    const vacia = document.createElement('option')
-    vacia.value = ''
-    vacia.textContent = 'Seleccionar...'
-    selectItem.appendChild(vacia)
-    ;(data.productos || []).forEach(p => {
-        const opcion = document.createElement('option')
-        opcion.value = p.id
-        opcion.textContent = `${p.producto} · Talle ${p.talle}${p.color_nombre ? ` · ${p.color_nombre}` : ''} · ${formatoPesos(p.precio_unitario)} (${p.cambiables} para cambiar)`
-        opcion.disabled = !(p.cambiables > 0)
-        selectItem.appendChild(opcion)
-    })
-
+    agregarFilaCambio('devuelto')
+    agregarFilaCambio('entregado')
     mostrarAccionesCambio('editar', ventaId)
 
-    const selectVariante = document.getElementById('cambio-variante')
-    selectVariante.innerHTML = '<option value="">Cargando productos con stock...</option>'
     try{
         const response = await fetch(data.cambio_url, { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
         const resultado = await response.json()
         if(!response.ok || !resultado.success) throw new Error(resultado.error || '')
-        selectVariante.textContent = ''
-        const primera = document.createElement('option')
-        primera.value = ''
-        primera.textContent = resultado.variantes.length ? 'Seleccionar...' : 'No hay productos con stock'
-        selectVariante.appendChild(primera)
-        resultado.variantes.forEach(v => {
-            const opcion = document.createElement('option')
-            opcion.value = v.valor
-            opcion.textContent = v.etiqueta
-            selectVariante.appendChild(opcion)
-        })
+        cambioVariantesConStock = resultado.variantes
     }catch(error){
-        selectVariante.innerHTML = '<option value="">No se pudieron cargar los productos</option>'
+        cambioVariantesConStock = []
         mostrarErrorCambio('No pudimos cargar los productos con stock. Cerrá y volvé a abrir el detalle.')
     }
+    document.querySelectorAll('#cambio-entregados .cambio-select').forEach(llenarSelectEntregado)
+}
+
+// Talles y colores con stock para lo que se lleva (null mientras se cargan)
+let cambioVariantesConStock = null
+
+function llenarSelectDevuelto(select){
+    const data = window.detalleVentaActual || {}
+    select.textContent = ''
+    const vacia = document.createElement('option')
+    vacia.value = ''
+    vacia.textContent = 'Seleccionar...'
+    select.appendChild(vacia)
+    // Productos de esta venta: solo los que todavía tienen unidades para cambiar
+    ;(data.productos || []).forEach(p => {
+        const opcion = document.createElement('option')
+        opcion.value = p.id
+        const precio = p.precio_cambio ?? p.precio_unitario
+        opcion.textContent = `${p.producto} · Talle ${p.talle}${p.color_nombre ? ` · ${p.color_nombre}` : ''} · ${formatoPesos(precio)} (${p.cambiables} para cambiar)`
+        opcion.disabled = !(p.cambiables > 0)
+        select.appendChild(opcion)
+    })
+}
+
+function llenarSelectEntregado(select){
+    const elegido = select.value
+    select.textContent = ''
+    const primera = document.createElement('option')
+    primera.value = ''
+    if(cambioVariantesConStock === null){
+        primera.textContent = 'Cargando productos con stock...'
+    }else{
+        primera.textContent = cambioVariantesConStock.length ? 'Seleccionar...' : 'No hay productos con stock'
+    }
+    select.appendChild(primera)
+    ;(cambioVariantesConStock || []).forEach(v => {
+        const opcion = document.createElement('option')
+        opcion.value = v.valor
+        opcion.textContent = v.etiqueta
+        select.appendChild(opcion)
+    })
+    select.value = elegido
+}
+
+function agregarFilaCambio(lado){
+    const contenedor = document.getElementById(lado === 'devuelto' ? 'cambio-devueltos' : 'cambio-entregados')
+    if(!contenedor) return
+    const fila = document.createElement('div')
+    fila.className = 'd-flex gap-2 mb-2 align-items-center cambio-fila'
+    fila.innerHTML = `
+        <select class="form-select rounded-pill campo-cambio cambio-select" aria-label="${lado === 'devuelto' ? 'Prenda que devuelve' : 'Prenda que se lleva'}"></select>
+        <input type="number" min="1" step="1" value="1" class="form-control rounded-pill campo-cambio cambio-cantidad" style="max-width:90px;" aria-label="Cantidad">
+        <button type="button" class="btn btn-sm btn-soft rounded-circle campo-cambio" title="Quitar" aria-label="Quitar">
+            <i class="bi bi-x-lg"></i>
+        </button>
+    `
+    const select = fila.querySelector('.cambio-select')
+    if(lado === 'devuelto') llenarSelectDevuelto(select)
+    else llenarSelectEntregado(select)
+    fila.querySelector('button').addEventListener('click', () => {
+        // Siempre queda al menos una fila de cada lado
+        if(contenedor.querySelectorAll('.cambio-fila').length > 1) fila.remove()
+        else { select.value = ''; fila.querySelector('.cambio-cantidad').value = 1 }
+    })
+    contenedor.appendChild(fila)
+}
+
+function leerFilasCambio(contenedorId, campo){
+    return Array.from(document.querySelectorAll(`#${contenedorId} .cambio-fila`))
+        .map(fila => ({ [campo]: fila.querySelector('.cambio-select').value, cantidad: fila.querySelector('.cambio-cantidad').value }))
+        .filter(linea => linea[campo])
 }
 
 function mostrarAccionesCambio(paso, ventaId){
@@ -3617,14 +3668,12 @@ async function enviarCambioVenta(datos){
 async function revisarCambioVenta(ventaId){
     mostrarErrorCambio('')
     const datos = {
-        item_id: document.getElementById('cambio-item').value,
-        cantidad_devuelta: document.getElementById('cambio-cantidad-devuelta').value,
-        variante_entregada: document.getElementById('cambio-variante').value,
-        cantidad_entregada: document.getElementById('cambio-cantidad-entregada').value,
+        devueltos: leerFilasCambio('cambio-devueltos', 'item_id'),
+        entregados: leerFilasCambio('cambio-entregados', 'variante_entregada'),
         motivo: document.getElementById('cambio-motivo').value,
     }
-    if(!datos.item_id || !datos.variante_entregada){
-        mostrarErrorCambio('Elegí el producto que devuelve y el que se lleva.')
+    if(!datos.devueltos.length || !datos.entregados.length){
+        mostrarErrorCambio('Elegí al menos una prenda que devuelve y una que se lleva.')
         return
     }
     const boton = document.getElementById('btn-revisar-cambio')
@@ -3639,23 +3688,26 @@ async function revisarCambioVenta(ventaId){
     cambioVentaRevisado = { ...datos, operacion_id: resultado.operacion_id }
     const r = resultado.resumen
     const diferencia = Number(r.diferencia)
+    const filas = (lineas, icono, verbo) => lineas.map(l => `
+        <div class="d-flex justify-content-between small gap-2">
+            <span><i class="bi ${icono} me-1"></i>${verbo} ${escHtml(l.cantidad)} × ${escHtml(l.descripcion)} (${formatoPesos(l.precio_unitario)} c/u${l.precio_lista !== l.precio_unitario ? `, lista ${formatoPesos(l.precio_lista)}` : ''})</span>
+            <span class="fw-bold text-nowrap">${formatoPesos(l.subtotal)}</span>
+        </div>
+    `).join('')
     document.getElementById('cambio-resumen').innerHTML = `
         <div class="rounded-4 p-3 mb-3 bg-white border">
             <div class="fw-bold mb-2">Resumen del cambio</div>
-            <div class="d-flex justify-content-between small gap-2">
-                <span><i class="bi bi-arrow-return-left me-1"></i>Devuelve ${escHtml(r.devuelto.cantidad)} × ${escHtml(r.devuelto.descripcion)} (${formatoPesos(r.devuelto.precio_unitario)} c/u)</span>
-                <span class="fw-bold text-nowrap">${formatoPesos(r.devuelto.subtotal)}</span>
-            </div>
-            <div class="d-flex justify-content-between small gap-2">
-                <span><i class="bi bi-arrow-right me-1"></i>Se lleva ${escHtml(r.entregado.cantidad)} × ${escHtml(r.entregado.descripcion)} (${formatoPesos(r.entregado.precio_unitario)} c/u)</span>
-                <span class="fw-bold text-nowrap">${formatoPesos(r.entregado.subtotal)}</span>
-            </div>
+            ${filas(r.devueltos, 'bi-arrow-return-left', 'Devuelve')}
+            <div class="d-flex justify-content-between small text-muted mb-2"><span>Total que devuelve</span><span>${formatoPesos(r.total_devuelto)}</span></div>
+            ${filas(r.entregados, 'bi-arrow-right', 'Se lleva')}
+            <div class="d-flex justify-content-between small text-muted"><span>Total que se lleva</span><span>${formatoPesos(r.total_entregado)}</span></div>
             <hr class="my-2">
             <div class="d-flex justify-content-between">
                 <span class="fw-bold">Diferencia</span>
                 <span class="fw-bold ${diferencia > 0 ? 'text-danger' : (diferencia < 0 ? 'text-success' : '')}">${formatoPesos(Math.abs(diferencia))}</span>
             </div>
-            <small class="text-muted">${escHtml(r.detalle)}</small>
+            <small class="text-muted d-block">${escHtml(r.detalle)}</small>
+            ${r.descuento_texto ? `<small class="text-muted d-block mt-1">${escHtml(r.descuento_texto)}</small>` : ''}
         </div>
     `
     bloquearFormularioCambio(true)
