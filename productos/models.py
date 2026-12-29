@@ -74,6 +74,10 @@ class Producto(models.Model):
     avios = models.TextField(blank=True, null=True)
     etiquetas = models.TextField(blank=True, null=True)
     activo = models.BooleanField(default=True)
+    # Archivado: se "eliminó" pero tenía ventas. Sale del panel y de la tienda y pierde sus
+    # fotos, pero la fila queda para que pedidos, ventas y estadísticas no cambien.
+    archivado = models.BooleanField(default=False)
+    archivado_en = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     imagen_tecnica = models.ImageField(upload_to='productos/fichas/', blank=True, null=True)
     tamano_paquete = models.CharField(max_length=20, choices=TAMANOS_PAQUETE, default='mediano')

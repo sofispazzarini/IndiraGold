@@ -301,8 +301,9 @@ class CotizacionCheckoutTests(CatalogoMixin, TestCase):
 class MigracionPaquetesTests(TransactionTestCase):
     """La migración nueva no toca los productos: cada uno conserva el tamaño que ya tenía."""
 
-    anterior = [('pedidos', '0040_merge_20261011_1001')]
-    nueva = [('pedidos', '0041_configuracion_paquete')]
+    # productos también vuelve atrás: sus campos posteriores no existen en el modelo histórico
+    anterior = [('pedidos', '0040_merge_20261011_1001'), ('productos', '0038_oferta_tipo')]
+    nueva = [('pedidos', '0041_configuracion_paquete'), ('productos', '0039_producto_archivado')]
 
     def test_los_productos_existentes_conservan_su_tamano(self):
         executor = MigrationExecutor(connection)

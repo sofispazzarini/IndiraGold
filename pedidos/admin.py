@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import Pedido, PedidoItem, Pago, Gasto, Cambio, NotaCredito
+from .models import Pedido, PedidoItem, Pago, Gasto, Cambio, CambioLinea, NotaCredito
 from .models import VentaLocal, VentaLocalItem, ConfiguracionEnvio, ConfiguracionPago, PlanCuotasMercadoPago, EnvioPedido
 from .models import ConfiguracionPaquete
 from productos.models import Producto
@@ -14,6 +14,18 @@ class CambioInlineVentaLocal(admin.TabularInline):
     fields = ('producto_devuelto', 'variante_devuelta', 'cantidad_devuelta',
               'producto_entregado', 'variante_entregada', 'cantidad_entregada', 'motivo', 'fecha')
     readonly_fields = ('fecha',)
+
+
+class CambioLineaInline(admin.TabularInline):
+    model = CambioLinea
+    extra = 0
+    fields = ('lado', 'producto', 'variante', 'color', 'cantidad', 'precio_lista', 'precio_unitario')
+
+
+@admin.register(Cambio)
+class CambioAdmin(admin.ModelAdmin):
+    list_display = ('id', 'fecha', 'venta_local', 'pedido', 'diferencia')
+    inlines = [CambioLineaInline]
 
 
 class NotaCreditoInlineVentaLocal(admin.TabularInline):

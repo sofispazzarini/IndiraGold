@@ -1,4 +1,5 @@
-"""Derivadas WebP versionadas; nunca reemplaza ni elimina el original."""
+"""Derivadas WebP versionadas. Generarlas nunca reemplaza el original; borrar_archivos_imagen
+borra el original y sus derivadas cuando la foto se elimina."""
 import hashlib
 import logging
 from io import BytesIO
@@ -49,3 +50,42 @@ def url_imagen(archivo, lado=960):
     except OSError:
         logger.warning('No se pudo consultar la imagen optimizada; se usa el original.')
     return archivo.url
+
+
+def borrar_archivos_imagen(archivo):
+    """Borra del almacenamiento el archivo y sus derivadas WebP. Un archivo que ya no está
+    no es un error: solo se registra si el almacenamiento falla."""
+    if not archivo or not archivo.name:
+        return
+    storage = archivo.storage
+    for nombre in [archivo.name] + [nombre_derivada(archivo, lado) for lado in TAMANOS]:
+        try:
+            storage.delete(nombre)
+        except OSError:
+            logger.warning('No se pudo borrar el archivo %s', nombre)
+
+
+def borrar_archivos_al_confirmar(archivos):
+    """Borra los archivos recién cuando la transacción se confirma: si la base falla, las
+    filas siguen apuntando a fotos que todavía existen."""
+    from django.db import transaction
+
+    # Copias de los FieldFile: después del commit la instancia ya puede no existir
+    pendientes = [(archivo.storage, archivo.name) for archivo in archivos if archivo and archivo.name]
+
+    def borrar():
+        for storage, nombre in pendientes:
+            borrar_archivos_imagen(_Archivo(storage, nombre))
+
+    transaction.on_commit(borrar)
+
+
+class _Archivo:
+    """Lo mínimo de un FieldFile que usa borrar_archivos_imagen."""
+
+    def __init__(self, storage, name):
+        self.storage = storage
+        self.name = name
+
+    def __bool__(self):
+        return bool(self.name)

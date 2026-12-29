@@ -8,7 +8,7 @@ from django.db import IntegrityError, connection
 from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 
-from pedidos.models import Cambio, NotaCredito, Pedido, VentaLocal
+from pedidos.models import Cambio, CambioLinea, ConfiguracionPago, NotaCredito, Pedido, VentaLocal
 from pedidos.tests import DatosStockMixin, con_demora, en_paralelo
 from users.models import Cliente
 
@@ -18,10 +18,10 @@ class CambioVentaLocalMixin(DatosStockMixin):
         self.crear_datos()
         self.admin_client = self.admin_logueado()
 
-    def vender(self, lineas, client=None):
+    def vender(self, lineas, client=None, metodo_pago='efectivo'):
         """Venta presencial real (por la vista del POS). lineas: [(variante, cantidad, color)]"""
         datos = {
-            'cliente_id': self.cliente_a.user_id, 'metodo_pago': 'efectivo', 'metodo_entrega': 'local',
+            'cliente_id': self.cliente_a.user_id, 'metodo_pago': metodo_pago, 'metodo_entrega': 'local',
             'productos': [{'variante_id': v.id, 'cantidad': c, 'color': color or ''} for v, c, color in lineas],
         }
         respuesta = (client or self.admin_client).post(
@@ -45,6 +45,9 @@ class CambioVentaLocalMixin(DatosStockMixin):
             'variante_entregada': f'{variante.id}|{color or ""}', 'cantidad_entregada': cantidad_entregada,
             **extra,
         }
+
+    def prendas(self, cambio, lado):
+        return list(cambio.lineas.filter(lado=lado).values_list('variante', 'color', 'cantidad', 'precio_lista', 'precio_unitario'))
 
     def revisar(self, venta, datos, client=None):
         return self.enviar(venta.id, datos, client)
@@ -74,11 +77,10 @@ class CambioVentaLocalTests(CambioVentaLocalMixin, TestCase):
 
         cambio = Cambio.objects.get()
         self.assertEqual((cambio.venta_local_id, cambio.pedido_id), (venta.id, None))
-        self.assertEqual((cambio.variante_devuelta, cambio.color_devuelto, cambio.cantidad_devuelta), (self.bota_m, 'Rojo', 1))
-        self.assertEqual((cambio.variante_entregada, cambio.color_entregado, cambio.cantidad_entregada), (self.bota_m, 'Azul', 1))
-        self.assertEqual((cambio.producto_devuelto, cambio.producto_entregado), (self.bota, self.bota))
-        self.assertEqual((cambio.precio_devuelto, cambio.precio_entregado, cambio.diferencia),
-                         (Decimal('5000.00'), Decimal('5000.00'), Decimal('0.00')))
+        self.assertEqual(self.prendas(cambio, 'devuelto'), [(self.bota_m.id, 'Rojo', 1, Decimal('5000.00'), Decimal('5000.00'))])
+        self.assertEqual(self.prendas(cambio, 'entregado'), [(self.bota_m.id, 'Azul', 1, Decimal('5000.00'), Decimal('5000.00'))])
+        self.assertEqual(set(cambio.lineas.values_list('producto', flat=True)), {self.bota.id})
+        self.assertEqual((cambio.cantidad_devuelta, cambio.cantidad_entregada, cambio.diferencia), (1, 1, Decimal('0.00')))
         self.assertEqual(cambio.registrado_por, self.admin)
         venta.refresh_from_db()
         self.assertEqual((venta.total, venta.saldo_pendiente, venta.estado_pago), (Decimal('5000.00'), Decimal('0.00'), 'PAGADO'))
@@ -163,8 +165,11 @@ class CambioVentaLocalTests(CambioVentaLocalMixin, TestCase):
         _, respuesta = self.cambiar(venta, datos)
         self.assertTrue(respuesta.json()['success'])
         cambio = Cambio.objects.get()
-        self.assertEqual((cambio.precio_devuelto, cambio.precio_entregado, cambio.diferencia),
-                         (Decimal('1000.00'), Decimal('5000.00'), Decimal('4000.00')))
+        self.assertEqual(
+            list(cambio.lineas.values_list('lado', 'precio_unitario')),
+            [('devuelto', Decimal('1000.00')), ('entregado', Decimal('5000.00'))],
+        )
+        self.assertEqual(cambio.diferencia, Decimal('4000.00'))
         self.assertFalse(NotaCredito.objects.exists())
 
     def test_un_producto_de_otra_venta_no_se_puede_cambiar(self):
@@ -261,9 +266,9 @@ class CambioVentaLocalTests(CambioVentaLocalMixin, TestCase):
         detalle = self.admin_client.get(reverse('pedidos:detalle_venta_local', args=[venta.id])).json()
         self.assertEqual(detalle['cambio_url'], self.url(venta.id))
         cambio = detalle['cambios'][0]
-        self.assertEqual(cambio['devuelto'], 'Bota · Talle M · Rojo')
-        self.assertEqual(cambio['entregado'], 'Remera · Talle M')
-        self.assertEqual((cambio['cantidad_devuelta'], cambio['cantidad_entregada'], cambio['diferencia']), (1, 1, -4000.0))
+        self.assertEqual(cambio['devueltos'], [{'descripcion': 'Bota · Talle M · Rojo', 'cantidad': 1}])
+        self.assertEqual(cambio['entregados'], [{'descripcion': 'Remera · Talle M', 'cantidad': 1}])
+        self.assertEqual(cambio['diferencia'], -4000.0)
         self.assertEqual(cambio['motivo'], 'Le quedó grande')
         self.assertEqual(cambio['usuario'], self.admin.username)
         self.assertEqual(detalle['notas_credito'][0]['monto'], 4000.0)
@@ -304,6 +309,117 @@ class VentasLocalesSiguenIgualTests(CambioVentaLocalMixin, TestCase):
         self.assertContains(respuesta, 'abrirFormularioCambio')
 
 
+class CambioVariasPrendasYDescuentoTests(CambioVentaLocalMixin, TestCase):
+    """Varias prendas de cada lado y precios con el descuento del medio de pago de la venta."""
+
+    def setUp(self):
+        self.preparar()
+        configuracion = ConfiguracionPago.actual()
+        configuracion.transferencia_activa = True
+        configuracion.descuento_transferencia_porcentaje = Decimal('15')
+        configuracion.descuento_efectivo_porcentaje = Decimal('0')
+        configuracion.save()
+
+    def entregado(self, variante, color, cantidad):
+        return {'variante_entregada': f'{variante.id}|{color or ""}', 'cantidad': cantidad}
+
+    def test_venta_por_transferencia_deja_una_prenda_y_se_lleva_dos_distintas(self):
+        venta = self.vender([(self.remera_l, 1, None)], metodo_pago='transferencia')
+        self.assertEqual(venta.descuento_pago_porcentaje, Decimal('15'))
+        datos = {
+            'devueltos': [{'item_id': self.item(venta, self.remera_l).id, 'cantidad': 1}],
+            'entregados': [self.entregado(self.remera_m, '', 1), self.entregado(self.bota_m, 'Rojo', 1)],
+        }
+        resumen, respuesta = self.cambiar(venta, datos)
+        self.assertTrue(respuesta.json()['success'], respuesta.json())
+
+        r = resumen['resumen']
+        # Lo que dejó, a lo que pagó (1000 - 15%); lo que se lleva, al precio de hoy con el 15%
+        self.assertEqual([(l['precio_lista'], l['precio_unitario']) for l in r['devueltos']], [('1000.00', '850.00')])
+        self.assertEqual([(l['precio_lista'], l['precio_unitario']) for l in r['entregados']],
+                         [('1000.00', '850.00'), ('5000.00', '4250.00')])
+        self.assertEqual((r['total_devuelto'], r['total_entregado'], r['diferencia']), ('850.00', '5100.00', '4250.00'))
+        self.assertIn('15% de descuento por transferencia', r['descuento_texto'])
+
+        cambio = Cambio.objects.get()
+        self.assertEqual(cambio.diferencia, Decimal('4250.00'))
+        self.assertEqual((cambio.cantidad_devuelta, cambio.cantidad_entregada), (1, 2))
+        self.assertEqual(self.prendas(cambio, 'entregado'), [
+            (self.remera_m.id, '', 1, Decimal('1000.00'), Decimal('850.00')),
+            (self.bota_m.id, 'Rojo', 1, Decimal('5000.00'), Decimal('4250.00')),
+        ])
+        self.assertEqual((self.stock(self.remera_l), self.stock(self.remera_m), self.stock(self.bota_m_rojo)), (3, 1, 1))
+        total_original = venta.total
+        venta.refresh_from_db()
+        self.assertEqual(venta.total, total_original + Decimal('4250.00'))
+        self.assertEqual(venta.saldo_pendiente, Decimal('4250.00'))
+
+    def test_venta_sin_descuento_usa_precio_de_lista(self):
+        venta = self.vender([(self.remera_l, 1, None)])
+        self.assertEqual(venta.descuento_pago_porcentaje, Decimal('0'))
+        resumen, respuesta = self.cambiar(venta, {
+            'devueltos': [{'item_id': self.item(venta, self.remera_l).id, 'cantidad': 1}],
+            'entregados': [self.entregado(self.remera_m, '', 2)],
+        })
+        self.assertTrue(respuesta.json()['success'])
+        self.assertEqual(resumen['resumen']['diferencia'], '1000.00')
+        self.assertEqual(resumen['resumen']['descuento_texto'], '')
+
+    def test_devuelve_varias_prendas_y_se_genera_nota_de_credito(self):
+        venta = self.vender([(self.remera_l, 2, None), (self.bota_m, 1, 'Rojo')], metodo_pago='transferencia')
+        _, respuesta = self.cambiar(venta, {
+            'devueltos': [
+                {'item_id': self.item(venta, self.remera_l).id, 'cantidad': 2},
+                {'item_id': self.item(venta, self.bota_m, 'Rojo').id, 'cantidad': 1},
+            ],
+            'entregados': [self.entregado(self.bota_m, 'Azul', 1)],
+        })
+        self.assertTrue(respuesta.json()['success'], respuesta.json())
+        # Devuelve 2 × 850 + 4250 = 5950; se lleva 4250: 1700 a favor
+        self.assertEqual(NotaCredito.objects.get().monto, Decimal('1700.00'))
+        self.assertEqual((self.stock(self.remera_l), self.stock(self.bota_m_rojo), self.stock(self.bota_m_azul)), (3, 2, 0))
+        detalle = self.admin_client.get(reverse('pedidos:detalle_venta_local', args=[venta.id])).json()
+        self.assertEqual(len(detalle['cambios'][0]['devueltos']), 2)
+        self.assertEqual({p['cambiables'] for p in detalle['productos']}, {0})
+        self.assertEqual(detalle['productos'][0]['precio_cambio'], 850.0)
+
+    def test_sin_stock_de_una_de_las_prendas_no_se_registra_nada(self):
+        venta = self.vender([(self.remera_l, 1, None)])
+        datos = {
+            'devueltos': [{'item_id': self.item(venta, self.remera_l).id, 'cantidad': 1}],
+            # Hay 1 bota azul: pedida en dos filas suma 2
+            'entregados': [self.entregado(self.remera_m, '', 1), self.entregado(self.bota_m, 'Azul', 1),
+                           self.entregado(self.bota_m, 'Azul', 1)],
+        }
+        respuesta = self.revisar(venta, datos)
+        self.assertEqual(respuesta.status_code, 400)
+        self.assertIn('No hay stock suficiente', respuesta.json()['error'])
+        self.assertEqual((self.stock(self.remera_m), self.stock(self.bota_m_azul)), (2, 1))
+        self.assertFalse(Cambio.objects.exists())
+        self.assertFalse(CambioLinea.objects.exists())
+
+    def test_las_unidades_ya_cambiadas_no_se_vuelven_a_cambiar(self):
+        venta = self.vender([(self.remera_l, 2, None)])
+        item = self.item(venta, self.remera_l)
+        _, respuesta = self.cambiar(venta, {
+            'devueltos': [{'item_id': item.id, 'cantidad': 1}],
+            'entregados': [self.entregado(self.remera_m, '', 1)],
+        })
+        self.assertTrue(respuesta.json()['success'])
+        respuesta = self.revisar(venta, {
+            'devueltos': [{'item_id': item.id, 'cantidad': 1}, {'item_id': item.id, 'cantidad': 1}],
+            'entregados': [self.entregado(self.remera_m, '', 1)],
+        })
+        self.assertEqual(respuesta.status_code, 400)
+        self.assertIn('como máximo 1 unidad', respuesta.json()['error'])
+
+    def test_formato_de_lineas_invalido(self):
+        venta = self.vender([(self.remera_l, 1, None)])
+        for datos in ({'devueltos': 'x', 'entregados': []}, {'devueltos': [1], 'entregados': [1]},
+                      {'devueltos': [], 'entregados': [self.entregado(self.remera_m, '', 1)]}):
+            self.assertEqual(self.revisar(venta, datos).status_code, 400)
+
+
 class CambioPedidoOnlineSigueIgualTests(CambioVentaLocalMixin, TestCase):
     def setUp(self):
         self.preparar()
@@ -330,6 +446,15 @@ class CambioPedidoOnlineSigueIgualTests(CambioVentaLocalMixin, TestCase):
         self.assertEqual((self.stock(self.bota_m_rojo), self.stock(self.remera_m)), (2, 1))
         nota = NotaCredito.objects.get()
         self.assertEqual((nota.pedido_id, nota.venta_local_id, nota.monto), (pedido.id, None, Decimal('4000.00')))
+
+    def test_el_cambio_online_usa_el_descuento_del_medio_de_pago(self):
+        pedido = self.pedido_aceptado([(self.bota_m, 1, 'Rojo')])
+        Pedido.objects.filter(pk=pedido.pk).update(descuento_pago_porcentaje=Decimal('15'))
+        self.admin_client.post(reverse('pedidos:registrar_cambio', args=[pedido.id]), {
+            'item_devuelto': pedido.items.get().id, 'variante_entregada': f'{self.remera_m.id}|',
+        })
+        # (5000 - 1000) con 15% de descuento
+        self.assertEqual(NotaCredito.objects.get().monto, Decimal('3400.00'))
 
     def test_los_cambios_de_un_circuito_no_cuentan_en_el_otro(self):
         pedido = self.pedido_aceptado([(self.remera_l, 1, None)])
