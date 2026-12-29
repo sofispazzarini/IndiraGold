@@ -27,6 +27,7 @@ from .models import (
     CambioLinea,
     NotaCredito,
     NotaCreditoItem,
+    HistorialModificacionVenta,
 )
 from carritos.models import Carrito, CarritoItem
 from carritos.utils import get_or_create_cart, vincular_carrito_con_usuario
@@ -99,6 +100,22 @@ from .costos_cobro import (
     campos_costos_pago,
     datos_retencion_cobro,
     desglose_pago_mercado_pago,
+)
+from .servicios_ventas import (
+    ConflictoConcurrenciaError,
+    ESTADOS_PEDIDO_EDITABLES,
+    _direccion_actual_pedido,
+    _unidades_bloqueadas_pedido_item,
+    confirmar_eliminacion_venta_local,
+    confirmar_modificacion_pedido,
+    confirmar_modificacion_venta_local,
+    pedido_tiene_envio,
+    preparar_eliminacion_venta_local,
+    preparar_modificacion_pedido,
+    preparar_modificacion_venta_local,
+    recalcular_envio_pedido,
+    serializar_resumen_economico,
+    validar_pedido_editable,
 )
 logger = logging.getLogger(__name__)
 
@@ -700,7 +717,7 @@ def historial_cliente(request, cliente_id):
             'items': venta.items.count(),
             'url': f"{reverse('pedidos:ventas_presenciales')}?venta={venta.id}",
         }
-        for venta in VentaLocal.objects.filter(cliente=cliente)
+        for venta in VentaLocal.objects.filter(cliente=cliente, eliminada=False)
     ]
     compras.sort(key=lambda compra: compra['fecha'], reverse=True)
     validas = [compra for compra in compras if compra['cuenta']]
@@ -756,7 +773,8 @@ def deudas_pendientes(q=''):
     ).select_related('cliente__user')
 
     ventas_con_deuda = VentaLocal.objects.filter(
-        saldo_pendiente__gt=0
+        saldo_pendiente__gt=0,
+        eliminada=False,
     ).select_related('cliente__user')
 
     q = (q or '').strip()
@@ -855,27 +873,66 @@ def eliminar_gasto(request, gasto_id):
 
 def opciones_variantes_con_stock():
     """Opciones "<variante_id>|<color>" de talles (y colores, si el talle tiene stock por color)
-    con stock, para elegir qué producto se entrega en cambios o se agrega a un pedido."""
+    con stock de productos activos y no archivados, para cambios o edición de ventas y pedidos."""
     opciones = []
     for variante in Variante.objects.filter(
         activa=True,
-        stock__gt=0
+        stock__gt=0,
+        producto__archivado=False,
+        producto__activo=True,
     ).select_related('producto', 'talle').prefetch_related('variante_colores__color').order_by('producto__nombre', 'talle__nombre'):
         colores_activos = [vc for vc in variante.variante_colores.all() if vc.activo]
         etiqueta = f'{variante.producto.nombre} - Talle {variante.talle.nombre}'
+        precio_vigente = float(precio_unitario_vigente(variante))
         if colores_activos:
             for vc in colores_activos:
                 if vc.stock > 0:
                     opciones.append({
                         'valor': f'{variante.id}|{vc.color.nombre}',
+                        'variante_id': variante.id,
+                        'color': vc.color.nombre,
+                        'stock': vc.stock,
+                        'precio': precio_vigente,
                         'etiqueta': f'{etiqueta} - {vc.color.nombre} (Stock: {vc.stock})',
                     })
         else:
             opciones.append({
                 'valor': f'{variante.id}|',
+                'variante_id': variante.id,
+                'color': '',
+                'stock': variante.stock,
+                'precio': precio_vigente,
                 'etiqueta': f'{etiqueta} (Stock: {variante.stock})',
             })
     return opciones
+
+
+def serializar_historial_modificaciones(queryset):
+    registros = []
+    for h in queryset.select_related('usuario').order_by('-fecha', '-id'):
+        usuario_nombre = ''
+        if h.usuario:
+            usuario_nombre = h.usuario.get_full_name() or h.usuario.username
+        registros.append({
+            'id': h.pk,
+            'tipo_operacion': h.tipo_operacion,
+            'tipo_label': h.get_tipo_operacion_display(),
+            'fecha': timezone.localtime(h.fecha).strftime('%d/%m/%Y %H:%M'),
+            'usuario': usuario_nombre,
+            'motivo': h.motivo,
+            'total_anterior': float(h.total_anterior),
+            'total_nuevo': float(h.total_nuevo),
+            'diferencia_economica': float(h.diferencia_economica),
+            'costo_envio_anterior': float(h.costo_envio_anterior) if h.costo_envio_anterior is not None else None,
+            'costo_envio_nuevo': float(h.costo_envio_nuevo) if h.costo_envio_nuevo is not None else None,
+            'monto_pagado': float(h.monto_pagado_al_momento),
+            'saldo_pendiente_nuevo': float(h.saldo_pendiente_nuevo),
+            'saldo_a_favor_nuevo': float(h.saldo_a_favor_nuevo),
+            'movimientos_stock': h.movimientos_stock or [],
+            'datos_anteriores': h.datos_anteriores or {},
+            'datos_nuevos': h.datos_nuevos or {},
+        })
+    return registros
 
 
 @admin_required
@@ -896,12 +953,22 @@ def detalle_pedido(request, pedido_id):
             'cambios__variante_devuelta__talle',
             'cambios__variante_entregada__talle',
             'notas_credito',
+            'historial_modificaciones__usuario',
         ),
         pk=pedido_id,
     )
     pago = getattr(pedido, 'pago', None)
     pagos_registrados = pedido.pagos_registrados.all()
-    saldo_pendiente = pedido.total - pedido.monto_pagado
+    saldo_pendiente = max(pedido.total - pedido.monto_pagado, Decimal('0.00'))
+    saldo_a_favor = pedido.saldo_a_favor
+
+    puede_editar = True
+    motivo_bloqueo_edicion = ''
+    try:
+        validar_pedido_editable(pedido)
+    except ValueError as error:
+        puede_editar = False
+        motivo_bloqueo_edicion = str(error)
 
     # Talles (y colores, si el talle tiene stock por color) disponibles para cambios
     variantes_disponibles = opciones_variantes_con_stock()
@@ -913,6 +980,11 @@ def detalle_pedido(request, pedido_id):
         'retencion_pagos_registrados': sum((p.retencion or Decimal('0.00') for p in pagos_registrados), Decimal('0.00')),
         'neto_pagos_registrados': sum((p.neto for p in pagos_registrados), Decimal('0.00')),
         'saldo_pendiente': saldo_pendiente,
+        'saldo_a_favor': saldo_a_favor,
+        'puede_editar': puede_editar,
+        'motivo_bloqueo_edicion': motivo_bloqueo_edicion,
+        'pedido_tiene_envio': pedido_tiene_envio(pedido),
+        'historial_modificaciones': pedido.historial_modificaciones.select_related('usuario').all(),
         'subtotal_items': sum((item.precio_total for item in pedido.items.all()), Decimal('0.00')),
         'items_devolvibles': [(item, unidades_devolvibles(item)) for item in pedido.items.all()],
         'admite_nota_credito': pedido.estado in Pedido.ESTADOS_CON_STOCK_DESCONTADO,
@@ -925,116 +997,160 @@ def detalle_pedido(request, pedido_id):
 
 @admin_required
 def editar_pedido(request, pedido_id):
-    """
-    Edita un pedido (solo si no está finalizado).
-    """
-    pedido = get_object_or_404(Pedido, pk=pedido_id)
-    
-    # Estados que impiden edición
-    estados_no_editables = ['entregado', 'cancelado']
-    if pedido.estado in estados_no_editables:
-        messages.error(request, f"No se pueden editar pedidos en estado '{pedido.get_estado_display()}'.")
+    """Edición segura de pedidos web (ítems, variantes, cantidades y envío con recálculo real).
+    - GET: pantalla de edición con previsualización y confirmación previa.
+    - POST JSON: flujo en 2 pasos (confirmar=False previsualiza y devuelve operacion_id/estado_hash;
+      confirmar=True aplica atómicamente y registra HistorialModificacionVenta).
+    - POST formulario clásico: compatibilidad retroactiva pasando por el mismo motor seguro."""
+    pedido = get_object_or_404(
+        Pedido.objects.select_related('cliente__user', 'envio', 'direccion', 'opcion_flex'),
+        pk=pedido_id,
+    )
+
+    es_json = (request.content_type or '').startswith('application/json')
+
+    try:
+        validar_pedido_editable(pedido)
+    except ValueError as error:
+        if es_json:
+            return JsonResponse({'success': False, 'error': str(error)}, status=400)
+        messages.error(request, str(error))
         return redirect('pedidos:detalle_pedido', pedido_id=pedido.id)
-    
-    if request.method == 'POST':
+
+    if request.method == 'POST' and es_json:
         try:
-            with transaction.atomic():
-                # Si el pedido tiene sus unidades descontadas (reservadas o vendidas), los cambios de
-                # cantidad o de ítems mueven stock (talle y color); si no, solo se valida que alcance.
-                pedido = Pedido.objects.select_for_update().get(pk=pedido.pk)
-                stock_descontado = pedido.stock_descontado
-                ids_a_eliminar = set(request.POST.getlist('eliminar_item'))
-                for item in list(PedidoItem.objects.filter(pedido=pedido).select_related('variante__producto', 'variante__talle')):
-                    try:
-                        nueva_cantidad = int(request.POST.get(f'cantidad_{item.id}', item.cantidad))
-                    except (TypeError, ValueError):
-                        nueva_cantidad = item.cantidad
+            datos = json.loads(request.body or b'{}')
+        except (json.JSONDecodeError, ValueError):
+            datos = None
+        if not isinstance(datos, dict):
+            return JsonResponse({'success': False, 'error': 'Formato de datos inválido.'}, status=400)
 
-                    if str(item.id) in ids_a_eliminar or nueva_cantidad <= 0:
-                        if stock_descontado:
-                            reponer_stock(item.variante, item.cantidad, item.color_nombre)
-                        item.delete()
-                        continue
+        if not datos.get('confirmar'):
+            try:
+                plan = preparar_modificacion_pedido(pedido, datos)
+            except ValueError as error:
+                return JsonResponse({'success': False, 'error': str(error)}, status=400)
+            envio_plan = plan['envio_plan']
+            return JsonResponse({
+                'success': True,
+                'confirmado': False,
+                'operacion_id': uuid.uuid4().hex,
+                'estado_hash': plan['estado_hash'],
+                'resumen': {
+                    'cambios_items': plan['cambios_detalle'],
+                    'movimientos_stock': plan['movimientos_previstos'],
+                    'economico': serializar_resumen_economico(plan['economico']),
+                    'subtotal_nuevo': str(plan['subtotal_nuevo']),
+                    'descuento_monto_nuevo': str(plan['descuento_monto_nuevo']),
+                    'descuento_pago_porcentaje': str(plan['descuento_pago_porcentaje']),
+                    'descuento_pago_monto_nuevo': str(plan['descuento_pago_monto_nuevo']),
+                    'envio': {
+                        'aplica_envio': envio_plan['aplica_envio'],
+                        'cambio_metodo': envio_plan.get('cambio_metodo', False),
+                        'metodo_entrega_nuevo': envio_plan.get('metodo_entrega_nuevo', pedido.metodo_entrega),
+                        'envio_modificado': envio_plan['envio_modificado'],
+                        'costo_original': str(envio_plan['costo_original']),
+                        'costo_nuevo': str(envio_plan['costo_nuevo']),
+                        'diferencia_envio': str(envio_plan['diferencia_envio']),
+                        'detalle_servicio': envio_plan['detalle_servicio'],
+                        'datos_envio': envio_plan['datos_envio'],
+                        'servicios_disponibles': envio_plan['servicios_disponibles'],
+                    },
+                },
+            })
 
-                    diferencia = nueva_cantidad - item.cantidad
-                    if diferencia > 0:
-                        if stock_descontado:
-                            descontar_stock(item.variante, diferencia, item.color_nombre)
-                        else:
-                            validar_stock(item.variante, nueva_cantidad, item.color_nombre)
-                    elif diferencia < 0 and stock_descontado:
-                        reponer_stock(item.variante, -diferencia, item.color_nombre)
+        try:
+            resultado = confirmar_modificacion_pedido(pedido.pk, datos, request.user)
+        except ConflictoConcurrenciaError as error:
+            return JsonResponse({'success': False, 'error': str(error)}, status=409)
+        except ValueError as error:
+            return JsonResponse({'success': False, 'error': str(error)}, status=400)
+        except Exception:
+            logger.exception('Error inesperado al modificar el pedido %s', pedido.pk)
+            return JsonResponse(
+                {'success': False, 'error': 'No pudimos guardar los cambios del pedido. Probá de nuevo.'},
+                status=400,
+            )
 
-                    if diferencia:
-                        item.cantidad = nueva_cantidad
-                        item.precio_total = item.precio_unitario * nueva_cantidad
-                        item.save()
+        return JsonResponse({
+            'success': True,
+            'confirmado': True,
+            'duplicado': resultado['duplicado'],
+            'mensaje': (
+                'Esta modificación ya estaba registrada; no se aplicó de nuevo.'
+                if resultado['duplicado']
+                else 'Pedido actualizado correctamente.'
+            ),
+            'redirect_url': reverse('pedidos:detalle_pedido', args=[pedido.pk]),
+            **{k: v for k, v in resultado.items() if k != 'duplicado'},
+        })
 
-                # Agregar nuevo item ("<variante_id>|<color>")
-                variante_valor = request.POST.get('nueva_variante_id') or ''
-                cantidad_nueva = request.POST.get('nueva_cantidad')
-                if variante_valor and cantidad_nueva:
-                    variante_id, _, color_nuevo = variante_valor.partition('|')
-                    variante = Variante.objects.filter(id=variante_id).select_related('producto', 'talle').first()
-                    try:
-                        cantidad_nueva_int = int(cantidad_nueva)
-                    except (TypeError, ValueError):
-                        cantidad_nueva_int = 0
-                    if variante and cantidad_nueva_int > 0:
-                        if stock_descontado:
-                            descontar_stock(variante, cantidad_nueva_int, color_nuevo or None)
-                        else:
-                            validar_stock(variante, cantidad_nueva_int, color_nuevo or None)
-                        precio_unitario = precio_unitario_vigente(variante)
-                        PedidoItem.objects.create(
-                            pedido=pedido,
-                            variante=variante,
-                            color_nombre=color_nuevo or None,
-                            cantidad=cantidad_nueva_int,
-                            precio_unitario=precio_unitario,
-                            precio_total=precio_unitario * cantidad_nueva_int,
-                        )
+    if request.method == 'POST':
+        # Compatibilidad con formulario tradicional (pasa por las mismas validaciones de seguridad)
+        ids_a_eliminar = set(request.POST.getlist('eliminar_item'))
+        items_payload = []
+        for item in PedidoItem.objects.filter(pedido=pedido).select_related('variante'):
+            try:
+                nueva_cantidad = int(request.POST.get(f'cantidad_{item.id}', item.cantidad))
+            except (TypeError, ValueError):
+                nueva_cantidad = item.cantidad
+            if str(item.id) in ids_a_eliminar or nueva_cantidad <= 0:
+                continue
+            items_payload.append({
+                'item_id': item.id,
+                'variante_id': item.variante_id,
+                'color': item.color_nombre or '',
+                'cantidad': nueva_cantidad,
+            })
 
-                items_finales = list(PedidoItem.objects.filter(pedido=pedido))
-                if not items_finales:
-                    raise ValueError(
-                        'El pedido tiene que tener al menos un producto. Si ya no corresponde, cambiá su estado a Cancelado.'
-                    )
+        variante_valor = request.POST.get('nueva_variante_id') or ''
+        cantidad_nueva = request.POST.get('nueva_cantidad')
+        if variante_valor and cantidad_nueva:
+            variante_id, _, color_nuevo = variante_valor.partition('|')
+            try:
+                cantidad_nueva_int = int(cantidad_nueva)
+            except (TypeError, ValueError):
+                cantidad_nueva_int = 0
+            if variante_id.isdigit() and cantidad_nueva_int > 0:
+                items_payload.append({
+                    'variante_id': int(variante_id),
+                    'color': color_nuevo,
+                    'cantidad': cantidad_nueva_int,
+                })
 
-                pedido.metodo_entrega = request.POST.get('metodo_entrega', pedido.metodo_entrega)
-                pedido.codigo_postal = request.POST.get('codigo_postal', pedido.codigo_postal)
-                pedido.localidad = request.POST.get('localidad', pedido.localidad)
-                pedido.calle_numero = request.POST.get('calle_numero', pedido.calle_numero)
+        envio_payload = {}
+        for campo in ('metodo_entrega', 'direccion_id', 'calle_numero', 'localidad', 'provincia', 'codigo_postal', 'opcion_flex_id', 'tipo_correo', 'servicio_correo', 'sucursal_correo', 'sucursal_correo_id'):
+            if campo in request.POST and request.POST.get(campo) != '':
+                envio_payload[campo] = request.POST.get(campo)
 
-                # El costo de envío se conserva; solo el retiro en local no tiene envío
-                if pedido.metodo_entrega == 'local':
-                    pedido.costo_envio = Decimal('0.00')
+        nuevo_estado = request.POST.get('estado', pedido.estado)
+        motivo_form = (request.POST.get('motivo') or '').strip() or 'Edición desde formulario de pedido'
 
-                # Actualizar dirección
-                direccion_info = request.POST.get('direccion_info', '').strip()
-                # Vacío (o el "None" que quedó guardado antes) = sin dirección editada a mano
-                pedido.direccion_info = direccion_info if direccion_info.lower() not in ('', 'none') else None
+        try:
+            datos_mod = {
+                'items': items_payload,
+                'envio': envio_payload,
+                'motivo': motivo_form,
+                'operacion_id': uuid.uuid4().hex,
+                'confirmar': True,
+            }
+            hay_cambios_mod = True
+            try:
+                preparar_modificacion_pedido(pedido, datos_mod)
+            except ValueError as err_prep:
+                if 'No realizaste ningún cambio' in str(err_prep):
+                    hay_cambios_mod = False
+                else:
+                    raise
 
-                # Actualizar estado (mismas reglas y movimiento de stock que en la gestión de pedidos)
-                nuevo_estado = request.POST.get('estado', pedido.estado)
-                if nuevo_estado in dict(Pedido.ESTADOS) and nuevo_estado != pedido.estado:
-                    cambiar_estado_pedido(pedido, nuevo_estado)
+            if hay_cambios_mod:
+                confirmar_modificacion_pedido(pedido.pk, datos_mod, request.user)
 
-                # Total = ítems - descuento + envío, y la deuda acompaña al total
-                subtotal_items = sum((item.precio_total for item in items_finales), Decimal('0.00'))
-                if pedido.descuento_porcentaje:
-                    pedido.descuento_monto = monto_decimal(
-                        subtotal_items * Decimal(pedido.descuento_porcentaje) / Decimal(100)
-                    )
-                pedido.descuento_monto = min(pedido.descuento_monto or Decimal('0.00'), subtotal_items)
-                totales_pago = calcular_totales(
-                    subtotal_items, pedido.costo_envio or Decimal('0.00'),
-                    pedido.descuento_pago_porcentaje, pedido.descuento_monto,
-                )
-                pedido.descuento_pago_monto = totales_pago['descuento']
-                pedido.total = totales_pago['total']
-                pedido.deuda = max(pedido.total - pedido.monto_pagado, Decimal('0.00'))
-                pedido.save()
+            if nuevo_estado in dict(Pedido.ESTADOS) and nuevo_estado != pedido.estado:
+                with transaction.atomic():
+                    bloqueado = Pedido.objects.select_for_update().get(pk=pedido.pk)
+                    cambiar_estado_pedido(bloqueado, nuevo_estado)
+                    bloqueado.save()
         except ValueError as error:
             messages.error(request, str(error))
             return redirect('pedidos:editar_pedido', pedido_id=pedido.id)
@@ -1042,17 +1158,114 @@ def editar_pedido(request, pedido_id):
         messages.success(request, 'Pedido actualizado correctamente.')
         return redirect('pedidos:detalle_pedido', pedido_id=pedido.id)
 
-    # GET: mostrar form
+    # GET: mostrar pantalla completa de edición de pedido web
     variantes_disponibles = opciones_variantes_con_stock()
-    items = pedido.items.all().select_related('variante__producto', 'variante__talle')
-    
+    items_qs = list(
+        pedido.items.all().select_related('variante__producto', 'variante__talle').prefetch_related('variante__variante_colores__color')
+    )
+    items_info = []
+    for it in items_qs:
+        bloqueadas = _unidades_bloqueadas_pedido_item(it)
+        tiene_nc = it.devoluciones.exists()
+        colores_var = [
+            {'nombre': vc.color.nombre, 'stock': vc.stock}
+            for vc in it.variante.variante_colores.all()
+            if vc.activo
+        ]
+        items_info.append({
+            'id': it.id,
+            'variante_id': it.variante_id,
+            'producto': it.variante.producto.nombre,
+            'codigo': it.variante.producto.codigo,
+            'talle': it.variante.talle.nombre,
+            'color': it.color_nombre or '',
+            'cantidad': it.cantidad,
+            'precio_unitario': float(it.precio_unitario),
+            'precio_total': float(it.precio_total),
+            'bloqueadas': bloqueadas,
+            'tiene_nc': tiene_nc,
+            'colores_variante': colores_var,
+        })
+
+    direcciones_cliente = direcciones_sin_duplicados(
+        pedido.cliente.direcciones.all().order_by('etiqueta', 'calle', 'numero')
+    )
+    opciones_flex = OpcionEnvioFlex.objects.filter(activo=True)
+    direccion_actual = _direccion_actual_pedido(pedido)
+
     context = {
         'pedido': pedido,
-        'items': items,
+        'items': items_qs,
+        'items_json': json.dumps(items_info),
         'variantes_disponibles': variantes_disponibles,
-        'estados_no_editables': ['entregado', 'cancelado'],
+        'variantes_json': json.dumps(variantes_disponibles),
+        'pedido_tiene_envio': pedido_tiene_envio(pedido),
+        'direccion_actual': direccion_actual,
+        'direcciones_cliente': direcciones_cliente,
+        'opciones_flex': opciones_flex,
+        'saldo_pendiente': max(pedido.total - pedido.monto_pagado, Decimal('0.00')),
+        'saldo_a_favor': pedido.saldo_a_favor,
+        'estados_editables': ESTADOS_PEDIDO_EDITABLES,
+        'estados_no_editables': [e for e, _ in Pedido.ESTADOS if e not in ESTADOS_PEDIDO_EDITABLES],
+        'historial_modificaciones': pedido.historial_modificaciones.select_related('usuario').all(),
     }
     return render(request, 'pedidos/editar_pedido.html', context)
+
+
+@admin_required
+@require_POST
+def recalcular_envio_pedido_view(request, pedido_id):
+    """Recalcula el costo de envío para un pedido web con envío sin guardar cambios.
+    Devuelve costo original, nuevo costo y diferencia exacta usando Flex o Correo Argentino real."""
+    pedido = get_object_or_404(
+        Pedido.objects.select_related('cliente', 'envio', 'direccion', 'opcion_flex'),
+        pk=pedido_id,
+    )
+    try:
+        validar_pedido_editable(pedido)
+    except ValueError as error:
+        return JsonResponse({'success': False, 'error': str(error)}, status=400)
+
+    try:
+        datos = json.loads(request.body or b'{}')
+    except (json.JSONDecodeError, ValueError):
+        datos = None
+    if not isinstance(datos, dict):
+        return JsonResponse({'success': False, 'error': 'Formato de datos inválido.'}, status=400)
+
+    items_propuestos = None
+    if isinstance(datos.get('items'), list) and datos['items']:
+        items_propuestos = []
+        for entrada in datos['items']:
+            var_id = str(entrada.get('variante_id') or '').strip()
+            cant = leer_cantidad(entrada.get('cantidad'))
+            if var_id.isdigit() and cant:
+                variante = Variante.objects.select_related('producto').filter(pk=int(var_id)).first()
+                if variante:
+                    items_propuestos.append({'variante': variante, 'cantidad': cant})
+
+    try:
+        resultado = recalcular_envio_pedido(
+            pedido,
+            datos_envio=datos.get('envio') if isinstance(datos.get('envio'), dict) else datos,
+            items_propuestos=items_propuestos,
+            forzar_recalculo=True,
+        )
+    except ValueError as error:
+        return JsonResponse({'success': False, 'error': str(error)}, status=400)
+
+    return JsonResponse({
+        'success': True,
+        'aplica_envio': resultado['aplica_envio'],
+        'cambio_metodo': resultado.get('cambio_metodo', False),
+        'metodo_entrega_nuevo': resultado.get('metodo_entrega_nuevo', pedido.metodo_entrega),
+        'costo_original': str(resultado['costo_original']),
+        'costo_nuevo': str(resultado['costo_nuevo']),
+        'diferencia_envio': str(resultado['diferencia_envio']),
+        'detalle_servicio': resultado['detalle_servicio'],
+        'servicios_disponibles': resultado['servicios_disponibles'],
+        'datos_envio': resultado['datos_envio'],
+    })
 
 def quitar_items_no_disponibles(request, carrito):
     """Productos o talles que el admin desactivó después de que el cliente los agregó: se sacan
@@ -2706,7 +2919,11 @@ def estadisticas_ventas(request):
     total_notas_credito = (
         NotaCredito.objects.filter(
             Q(pedido__in=pedidos)
-            | Q(venta_local__created_at__date__gte=fecha_inicio, venta_local__created_at__date__lte=fecha_fin)
+            | Q(
+                venta_local__eliminada=False,
+                venta_local__created_at__date__gte=fecha_inicio,
+                venta_local__created_at__date__lte=fecha_fin,
+            )
         ).exclude(estado='anulada').aggregate(total=Sum('monto'))['total']
         or Decimal('0.00')
     )
@@ -2748,10 +2965,12 @@ def estadisticas_ventas(request):
             item['estado']
         )
 
-    # Ventas presenciales del período: también son ventas (top, por tipo y evolución)
+    # Ventas presenciales del período: también son ventas (top, por tipo y evolución).
+    # Filtro explícito eliminada=False (no depender únicamente del Manager por defecto).
     ventas_locales_periodo = VentaLocal.objects.filter(
+        eliminada=False,
         created_at__date__gte=fecha_inicio,
-        created_at__date__lte=fecha_fin
+        created_at__date__lte=fecha_fin,
     )
     importes_local = ventas_locales_periodo.aggregate(
         cantidad=Count('id'), total=Sum('total'), cobrado=Sum('monto_pagado'),
@@ -2791,7 +3010,7 @@ def estadisticas_ventas(request):
         .annotate(cantidad_total=Sum('cantidad'), ingresos=Sum('precio_total'))
     )
     filas_locales = (
-        VentaLocalItem.objects.filter(venta__in=ventas_locales_periodo)
+        VentaLocalItem.objects.filter(venta__in=ventas_locales_periodo, venta__eliminada=False)
         .values('producto__nombre')
         .annotate(cantidad_total=Sum('cantidad'), ingresos=Sum('subtotal'))
     )
@@ -3384,7 +3603,7 @@ def actualizar_tracking_envio(request, pedido_id):
 @admin_required
 def ventas_presenciales(request):
 
-    ventas = VentaLocal.objects.select_related(
+    ventas = VentaLocal.objects.filter(eliminada=False).select_related(
         'cliente',
         'cliente__user',
         'direccion'
@@ -3640,6 +3859,7 @@ def registrar_venta_local(request):
             es_regalo=es_regalo,
             costo_envio=costo_envio,
             opcion_flex=opcion_flex,
+            stock_descontado=True,
         )
 
         for variante, color, cantidad, precio_unitario, subtotal in lineas:
@@ -3741,13 +3961,19 @@ def registrar_venta_local(request):
 def detalle_venta_local(request, venta_id):
 
     venta = get_object_or_404(
-        VentaLocal,
+        VentaLocal.objects.filter(eliminada=False),
         id=venta_id
     )
 
-    items = venta.items.all()
+    items = venta.items.select_related('producto', 'variante__talle').all()
 
     data = {
+
+        'id': venta.id,
+        'cliente_user_id': venta.cliente.user_id,
+        'direccion_id': venta.direccion_id,
+        'opcion_flex_id': venta.opcion_flex_id,
+        'opcion_flex_nombre': venta.opcion_flex.nombre if venta.opcion_flex else '',
 
         'cliente': (
             f'{venta.cliente.user.first_name} '
@@ -3761,9 +3987,11 @@ def detalle_venta_local(request, venta_id):
         'total': float(venta.total),
         'descuento_pago_porcentaje': float(venta.descuento_pago_porcentaje),
         'descuento_pago_monto': float(venta.descuento_pago_monto),
+        'costo_envio': float(venta.costo_envio),
         'pagado': float(venta.monto_pagado),
 
         'pendiente': float(venta.saldo_pendiente),
+        'saldo_a_favor': float(venta.saldo_a_favor),
 
         'estado': venta.estado_pago,
         
@@ -3780,15 +4008,16 @@ def detalle_venta_local(request, venta_id):
         'ticket_cambio_url': f'/pedidos/venta-local/{venta.id}/ticket-cambio/',
 
         'ticket_envio_url': f'/pedidos/venta-local/{venta.id}/ticket-envio/',
+        'modificar_url': reverse('pedidos:modificar_venta_local', args=[venta.id]),
+        'eliminar_url': reverse('pedidos:eliminar_venta_local', args=[venta.id]),
 
         # El ticket de envío solo tiene sentido si la venta se envía (no con retiro en el local)
         'tiene_envio': venta.metodo_entrega == 'envio',
+        'tiene_cambios': venta.cambios.exists(),
+        'tiene_notas_credito_activas': venta.notas_credito.filter(estado__in=('vigente', 'usada')).exists(),
 
-        'direccion': (
-            f'{venta.direccion.etiqueta}: {venta.direccion.calle} {venta.direccion.numero}, '
-            f'{venta.direccion.ciudad}, {venta.direccion.provincia} - CP {venta.direccion.codigo_postal}'
-            if venta.direccion else ''
-        ),
+        'direccion': venta.direccion_texto,
+        'direccion_actual': venta.direccion_efectiva,
         
         'productos': []
 
@@ -3799,6 +4028,8 @@ def detalle_venta_local(request, venta_id):
         data['productos'].append({
 
             'id': item.id,
+            'producto_id': item.producto_id,
+            'variante_id': item.variante_id,
 
             'producto': item.producto.nombre,
 
@@ -3830,15 +4061,174 @@ def detalle_venta_local(request, venta_id):
     ).prefetch_related('lineas__producto', 'lineas__variante__talle').order_by('-fecha', '-id')]
     data['notas_credito'] = [
         {
+            'id': nota.id,
             'fecha': timezone.localtime(nota.fecha_creacion).strftime('%d/%m/%Y'),
             'monto': float(nota.monto),
             'estado': nota.get_estado_display(),
+            'estado_codigo': nota.estado,
             'motivo': nota.motivo,
         }
         for nota in venta.notas_credito.order_by('-fecha_creacion', '-id')
     ]
+    data['historial_modificaciones'] = serializar_historial_modificaciones(venta.historial_modificaciones)
 
     return JsonResponse(data)
+
+
+@admin_required
+def modificar_venta_local(request, venta_id):
+    """Modificación controlada de VentaLocal en 2 pasos (previsualizar y confirmar).
+    - GET: catálogo de variantes con stock para el editor.
+    - POST sin confirmar: valida y devuelve resumen económico y deltas de stock + operacion_id/estado_hash.
+    - POST con confirmar=True: aplica atómicamente, ajusta stock y deuda y registra historial inmutable."""
+    venta = get_object_or_404(VentaLocal.objects.filter(eliminada=False), pk=venta_id)
+
+    if request.method == 'GET':
+        return JsonResponse({
+            'success': True,
+            'variantes': opciones_variantes_con_stock(),
+            'opciones_flex': [
+                {
+                    'id': op.id,
+                    'nombre': op.nombre,
+                    'precio': float(op.costo_actual),
+                    'texto_costo': op.texto_costo,
+                    'zonas': op.zonas_lista,
+                }
+                for op in OpcionEnvioFlex.objects.filter(activo=True)
+            ],
+        })
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'error': 'Método no permitido.'}, status=405)
+
+    try:
+        datos = json.loads(request.body or b'{}')
+    except (json.JSONDecodeError, ValueError):
+        datos = None
+    if not isinstance(datos, dict):
+        return JsonResponse({'success': False, 'error': 'Formato de datos inválido.'}, status=400)
+
+    if not datos.get('confirmar'):
+        try:
+            plan = preparar_modificacion_venta_local(venta, datos)
+        except ValueError as error:
+            return JsonResponse({'success': False, 'error': str(error)}, status=400)
+        return JsonResponse({
+            'success': True,
+            'confirmado': False,
+            'operacion_id': uuid.uuid4().hex,
+            'estado_hash': plan['estado_hash'],
+            'resumen': {
+                'cambios_items': plan['cambios_detalle'],
+                'direccion': {
+                    'aplica_direccion': plan['direccion_plan']['aplica_direccion'],
+                    'direccion_modificada': plan['direccion_plan']['direccion_modificada'],
+                    'envio_modificado': plan['direccion_plan']['envio_modificado'],
+                    'texto_anterior': plan['direccion_plan']['texto_anterior'],
+                    'texto_nuevo': plan['direccion_plan']['texto_nuevo'],
+                    'direccion_nueva': plan['direccion_plan']['direccion_nueva'],
+                    'costo_envio_original': str(plan['direccion_plan']['costo_envio_original']),
+                    'costo_envio_nuevo': str(plan['direccion_plan']['costo_envio_nuevo']),
+                    'diferencia_envio': str(plan['direccion_plan']['diferencia_envio']),
+                    'detalle_envio': plan['direccion_plan']['detalle_envio'],
+                },
+                'movimientos_stock': plan['movimientos_previstos'],
+                'economico': serializar_resumen_economico(plan['economico']),
+                'subtotal_nuevo': str(plan['subtotal_nuevo']),
+                'costo_envio': str(plan['costo_envio_nuevo']),
+                'descuento_pago_porcentaje': str(plan['descuento_pago_porcentaje']),
+                'descuento_pago_monto': str(plan['descuento_pago_monto']),
+            },
+        })
+
+    try:
+        resultado = confirmar_modificacion_venta_local(venta.pk, datos, request.user)
+    except ConflictoConcurrenciaError as error:
+        return JsonResponse({'success': False, 'error': str(error)}, status=409)
+    except ValueError as error:
+        return JsonResponse({'success': False, 'error': str(error)}, status=400)
+    except Exception:
+        logger.exception('Error inesperado al modificar la venta local %s', venta.pk)
+        return JsonResponse(
+            {'success': False, 'error': 'No pudimos modificar la venta local. Probá de nuevo.'},
+            status=400,
+        )
+
+    return JsonResponse({
+        'success': True,
+        'confirmado': True,
+        'duplicado': resultado['duplicado'],
+        'mensaje': (
+            'Esta modificación ya estaba registrada; no se aplicó de nuevo.'
+            if resultado['duplicado']
+            else 'Venta local modificada y stock actualizado correctamente.'
+        ),
+        **{k: v for k, v in resultado.items() if k != 'duplicado'},
+    })
+
+
+@admin_required
+@require_POST
+def eliminar_venta_local(request, venta_id):
+    """Eliminación lógica exclusiva de VentaLocal con restitución exacta de stock en 2 pasos.
+    - POST sin confirmar: valida elegibilidad fail-closed y devuelve resumen exacto de stock a restituir,
+      deuda a descontar y pagos asociados a conciliar.
+    - POST con confirmar=True: ejecuta restitución, conciliación de pagos y borrado lógico atómicamente."""
+    venta = VentaLocal.all_objects.filter(pk=venta_id).first()
+    if not venta:
+        return JsonResponse({'success': False, 'error': 'Venta local no encontrada.'}, status=404)
+
+    try:
+        datos = json.loads(request.body or b'{}')
+    except (json.JSONDecodeError, ValueError):
+        datos = None
+    if not isinstance(datos, dict):
+        return JsonResponse({'success': False, 'error': 'Formato de datos inválido.'}, status=400)
+
+    if not datos.get('confirmar'):
+        try:
+            plan = preparar_eliminacion_venta_local(venta, datos)
+        except ValueError as error:
+            return JsonResponse({'success': False, 'error': str(error)}, status=400)
+        return JsonResponse({
+            'success': True,
+            'confirmado': False,
+            'operacion_id': uuid.uuid4().hex,
+            'estado_hash': plan['estado_hash'],
+            'resumen': {
+                'venta_id': venta.pk,
+                'movimientos_stock': plan['movimientos_previstos'],
+                'saldo_pendiente_a_descontar': str(plan['saldo_pendiente_a_descontar']),
+                'monto_pagado': str(plan['monto_pagado']),
+                'tiene_pagos': plan['tiene_pagos'],
+                'pagos': plan['pagos'],
+            },
+        })
+
+    try:
+        resultado = confirmar_eliminacion_venta_local(venta.pk, datos, request.user)
+    except ConflictoConcurrenciaError as error:
+        return JsonResponse({'success': False, 'error': str(error)}, status=409)
+    except ValueError as error:
+        return JsonResponse({'success': False, 'error': str(error)}, status=400)
+    except Exception:
+        logger.exception('Error inesperado al eliminar la venta local %s', venta.pk)
+        return JsonResponse(
+            {'success': False, 'error': 'No pudimos eliminar la venta local. No se aplicaron cambios.'},
+            status=400,
+        )
+
+    return JsonResponse({
+        'success': True,
+        'confirmado': True,
+        'duplicado': resultado['duplicado'],
+        'mensaje': (
+            'Esta venta ya estaba eliminada; no se restituyó stock nuevamente.'
+            if resultado['duplicado']
+            else 'Venta eliminada y stock restituido correctamente.'
+        ),
+        **{k: v for k, v in resultado.items() if k != 'duplicado'},
+    })
 
 
 def datos_pagos_venta_local(venta):
@@ -3936,7 +4326,9 @@ def contexto_ticket_venta(venta):
         'tiene_envio': costo_envio > 0,
         'metodo_pago': venta.get_metodo_pago_display(),
         'es_regalo': venta.es_regalo,
-        'direccion': venta.direccion,
+        # Si la venta tiene dirección propia editada, el ticket imprime esa sin tocar users.Direccion
+        'direccion': None if venta.tiene_direccion_propia else venta.direccion,
+        'pedido_direccion_texto': venta.direccion_texto,
     }
 
 
@@ -3998,7 +4390,7 @@ def contexto_ticket_pedido(pedido):
 @admin_required
 def ticket_cambio_venta_local(request, venta_id):
     venta = get_object_or_404(
-        VentaLocal.objects.select_related(
+        VentaLocal.objects.filter(eliminada=False).select_related(
             'cliente',
             'cliente__user',
             'direccion'
@@ -4016,7 +4408,7 @@ def ticket_cambio_venta_local(request, venta_id):
 @admin_required
 def ticket_envio_venta_local(request, venta_id):
     venta = get_object_or_404(
-        VentaLocal.objects.select_related(
+        VentaLocal.objects.filter(eliminada=False).select_related(
             'cliente',
             'cliente__user',
             'direccion'
@@ -4072,7 +4464,7 @@ def ticket_envio_pedido(request, pedido_id):
 def registrar_pago_venta(request, venta_id):
 
     venta = get_object_or_404(
-        VentaLocal,
+        VentaLocal.objects.filter(eliminada=False),
         id=venta_id
     )
 
@@ -4096,7 +4488,9 @@ def registrar_pago_venta(request, venta_id):
 
     # Venta bloqueada: dos cobros a la vez no superan el saldo ni suman la retención de más
     with transaction.atomic():
-        venta = VentaLocal.objects.select_for_update().get(pk=venta.pk)
+        venta = VentaLocal.all_objects.select_for_update().get(pk=venta.pk)
+        if venta.eliminada:
+            return JsonResponse({'success': False, 'error': 'Esta venta fue eliminada.'}, status=400)
         saldo_actual = venta.total - venta.monto_pagado
 
         if saldo_actual <= 0:
@@ -4241,7 +4635,9 @@ def registrar_pago_pedido(request, pedido_id):
 
         if pedido.deuda <= 0:
             pedido.deuda = 0
-            pedido.metodo_pago = metodo_pago
+            # Preservar el medio original si ya existe pago online de Mercado Pago o descuento histórico por medio de pago
+            if not Pago.objects.filter(pedido=pedido).exists() and not (pedido.descuento_pago_porcentaje or 0):
+                pedido.metodo_pago = metodo_pago
 
             # Un pedido pendiente que queda saldado pasa a "Pago aceptado". Sus unidades ya están
             # reservadas desde el checkout (solo se descuentan si es un pendiente anterior a la
@@ -4717,6 +5113,8 @@ def preparar_cambio_venta(venta, datos):
         variante = Variante.objects.select_related('producto', 'talle').filter(
             pk=variante_id if variante_id.isdigit() else None,
             activa=True,
+            producto__archivado=False,
+            producto__activo=True,
         ).first()
         if not variante:
             raise ValueError('Elegí el producto que se lleva el cliente.')
@@ -4819,10 +5217,23 @@ def registrar_cambio_venta_local(request, venta_id):
     - POST con "confirmar" y el "operacion_id" del resumen: registra el cambio, devuelve lo
       cambiado al stock y descuenta lo entregado, todo o nada. Repetir la misma operación (doble
       clic, reenvío) no registra otro cambio."""
-    venta = get_object_or_404(VentaLocal, pk=venta_id)
+    venta = get_object_or_404(VentaLocal.objects.filter(eliminada=False), pk=venta_id)
 
     if request.method == 'GET':
-        return JsonResponse({'success': True, 'variantes': opciones_variantes_con_stock()})
+        return JsonResponse({
+            'success': True,
+            'variantes': opciones_variantes_con_stock(),
+            'opciones_flex': [
+                {
+                    'id': op.id,
+                    'nombre': op.nombre,
+                    'precio': float(op.costo_actual),
+                    'texto_costo': op.texto_costo,
+                    'zonas': op.zonas_lista,
+                }
+                for op in OpcionEnvioFlex.objects.filter(activo=True)
+            ],
+        })
     if request.method != 'POST':
         return JsonResponse({'success': False, 'error': 'Método no permitido.'}, status=405)
 
@@ -4859,7 +5270,9 @@ def registrar_cambio_venta_local(request, venta_id):
         with transaction.atomic():
             # Venta bloqueada: dos confirmaciones a la vez se procesan de a una y la segunda ve el
             # cambio ya registrado y las unidades ya cambiadas
-            venta = VentaLocal.objects.select_for_update().get(pk=venta.pk)
+            venta = VentaLocal.all_objects.select_for_update().get(pk=venta.pk)
+            if venta.eliminada:
+                return JsonResponse({'success': False, 'error': 'Esta venta fue eliminada.'}, status=400)
             existente = Cambio.objects.filter(operacion_id=operacion_id).first()
             if existente:
                 if existente.venta_local_id != venta.pk:
@@ -5018,6 +5431,11 @@ def actualizar_nota_credito(request, nota_id, accion):
     Anularla vuelve a descontar las unidades que se habían devuelto al stock."""
     nota = get_object_or_404(NotaCredito, pk=nota_id)
     pedido_id = nota.pedido_id
+    destino_redirect = (
+        redirect('pedidos:detalle_pedido', pedido_id=pedido_id)
+        if pedido_id
+        else redirect('pedidos:ventas_presenciales')
+    )
 
     if nota.estado != 'vigente':
         messages.error(request, 'Solo se pueden modificar notas de crédito vigentes.')
@@ -5044,4 +5462,4 @@ def actualizar_nota_credito(request, nota_id, accion):
     else:
         messages.error(request, 'Acción no válida.')
 
-    return redirect('pedidos:detalle_pedido', pedido_id=pedido_id)
+    return destino_redirect

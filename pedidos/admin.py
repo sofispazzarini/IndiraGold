@@ -1,7 +1,23 @@
 from django.contrib import admin
-from .models import Pedido, PedidoItem, Pago, Gasto, Cambio, CambioLinea, NotaCredito
-from .models import VentaLocal, VentaLocalItem, ConfiguracionEnvio, ConfiguracionPago, PlanCuotasMercadoPago, EnvioPedido
-from .models import ConfiguracionPaquete
+from .models import (
+    Pedido,
+    PedidoItem,
+    Pago,
+    PagoPedido,
+    Gasto,
+    Cambio,
+    CambioLinea,
+    NotaCredito,
+    VentaLocal,
+    VentaLocalItem,
+    PagoVentaLocal,
+    HistorialModificacionVenta,
+    ConfiguracionEnvio,
+    ConfiguracionPago,
+    PlanCuotasMercadoPago,
+    EnvioPedido,
+    ConfiguracionPaquete,
+)
 from productos.models import Producto
 
 admin.site.register(VentaLocalItem)
@@ -38,7 +54,68 @@ class NotaCreditoInlineVentaLocal(admin.TabularInline):
 
 @admin.register(VentaLocal)
 class VentaLocalAdmin(admin.ModelAdmin):
+    list_display = ('id', 'cliente', 'total', 'monto_pagado', 'saldo_pendiente', 'estado_pago', 'eliminada', 'stock_restituido', 'created_at')
+    list_filter = ('eliminada', 'estado_pago', 'metodo_pago', 'created_at')
+    search_fields = ('id', 'cliente__dni', 'cliente__user__first_name', 'cliente__user__last_name', 'cliente__user__email')
+    readonly_fields = ('eliminada_en', 'eliminada_por', 'operacion_eliminacion_id', 'created_at')
     inlines = [CambioInlineVentaLocal, NotaCreditoInlineVentaLocal]
+
+    def get_queryset(self, request):
+        # Acceso restringido de auditoría: permite inspeccionar ventas eliminadas lógicamente
+        return VentaLocal.all_objects.all()
+
+    def has_delete_permission(self, request, obj=None):
+        # La eliminación física sin restitución de stock queda deshabilitada; usar la eliminación segura del panel.
+        return False
+
+    def get_actions(self, request):
+        actions = super().get_actions(request)
+        actions.pop('delete_selected', None)
+        return actions
+
+
+@admin.register(PagoVentaLocal)
+class PagoVentaLocalAdmin(admin.ModelAdmin):
+    list_display = ('id', 'venta', 'monto', 'metodo_pago', 'retencion', 'estado_conciliacion', 'fecha')
+    list_filter = ('estado_conciliacion', 'metodo_pago', 'fecha')
+    search_fields = ('venta__id', 'venta__cliente__dni', 'observacion_conciliacion')
+    readonly_fields = ('venta', 'monto', 'fecha', 'metodo_pago', 'retencion', 'retencion_porcentaje', 'retencion_origen')
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def get_actions(self, request):
+        actions = super().get_actions(request)
+        actions.pop('delete_selected', None)
+        return actions
+
+
+@admin.register(HistorialModificacionVenta)
+class HistorialModificacionVentaAdmin(admin.ModelAdmin):
+    list_display = ('id', 'tipo_operacion', 'pedido', 'venta_local', 'usuario', 'total_anterior', 'total_nuevo', 'diferencia_economica', 'fecha')
+    list_filter = ('tipo_operacion', 'fecha')
+    search_fields = ('pedido__id', 'venta_local__id', 'motivo', 'operacion_id', 'usuario__username')
+    readonly_fields = (
+        'tipo_operacion', 'pedido', 'venta_local', 'operacion_id', 'usuario', 'fecha', 'motivo',
+        'total_anterior', 'total_nuevo', 'diferencia_economica',
+        'costo_envio_anterior', 'costo_envio_nuevo',
+        'monto_pagado_al_momento', 'saldo_pendiente_nuevo', 'saldo_a_favor_nuevo',
+        'datos_anteriores', 'datos_nuevos', 'movimientos_stock',
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def get_actions(self, request):
+        actions = super().get_actions(request)
+        actions.pop('delete_selected', None)
+        return actions
 
 
 @admin.register(ConfiguracionEnvio)
@@ -119,12 +196,29 @@ class PedidoAdmin(admin.ModelAdmin):
     ordering = ('-created_at',)
     inlines = [CambioInlinePedido, NotaCreditoInlinePedido]
 
+    def has_delete_permission(self, request, obj=None):
+        # Prohibición expresa: los pedidos web no pueden eliminarse ni desde Django Admin.
+        return False
+
+    def get_actions(self, request):
+        actions = super().get_actions(request)
+        actions.pop('delete_selected', None)
+        return actions
+
 
 @admin.register(PedidoItem)
 class PedidoItemAdmin(admin.ModelAdmin):
     list_display = ('id', 'pedido', 'variante', 'cantidad', 'precio_total')
     list_filter = ('pedido__estado',)
     search_fields = ('pedido__id', 'variante__producto__nombre')
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def get_actions(self, request):
+        actions = super().get_actions(request)
+        actions.pop('delete_selected', None)
+        return actions
 
 
 @admin.register(Pago)

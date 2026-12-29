@@ -282,7 +282,7 @@ def dashboard_admin(request):
             'icono': 'x-circle' if cerrado else 'bag-check',
             'texto': format_html('Pedido <strong>#{}</strong> de {} · {}', pedido.id, nombre_cliente(pedido.cliente), pedido.get_estado_display()),
         }))
-    for venta in VentaLocal.objects.select_related('cliente__user').order_by('-created_at')[:6]:
+    for venta in VentaLocal.objects.filter(eliminada=False).select_related('cliente__user').order_by('-created_at')[:6]:
         eventos.append((venta.created_at, {
             'tipo': 'new-order',
             'icono': 'shop',

@@ -1490,6 +1490,7 @@
     class="modal fade"
     id="modalDetalleVenta"
     tabindex="-1"
+    data-bs-focus="false"
 >
 
     <div class="modal-dialog modal-lg modal-dialog-centered">
@@ -1960,12 +1961,16 @@ function abrirModalSobreVenta(id){
     // ESC cierra solo el modal de encima (el markup está dentro de la venta y el evento la cerraba también)
     document.getElementById(id).addEventListener('keydown', (e) => { if (e.key === 'Escape') e.stopPropagation() })
     document.getElementById(id).addEventListener('hidden.bs.modal', () => {
-        // Al cerrar el de encima, Bootstrap libera el scroll del body aunque la venta siga abierta
+        // Al cerrar el de encima, Bootstrap libera el scroll del body aunque la venta o su detalle sigan abiertos
         const ventaModal = document.getElementById('nuevaVentaModal')
-        if (ventaModal.classList.contains('show')) {
+        const detalleModal = document.getElementById('modalDetalleVenta')
+        if (ventaModal && ventaModal.classList.contains('show')) {
             document.body.classList.add('modal-open')
             // El foco vuelve a la venta para que ESC la siga cerrando
             ventaModal.focus()
+        } else if (detalleModal && detalleModal.classList.contains('show')) {
+            document.body.classList.add('modal-open')
+            detalleModal.focus()
         }
     })
 })
@@ -2121,10 +2126,15 @@ document.getElementById('formNuevaDireccionVenta').addEventListener('submit', as
             );
         }
 
-        await cargarDireccionesCliente(window.clienteSeleccionado);
+        if (window.modalDireccionOrigen === 'editar_venta' && window.editorVentaActivaId) {
+            await cargarDireccionesEditorVenta(window.editorVentaClienteUserId, data.direccion.id);
+            window.modalDireccionOrigen = null;
+        } else {
+            await cargarDireccionesCliente(window.clienteSeleccionado);
 
-        direccionEnvioSelect.value = String(data.direccion.id);
-        direccionEnvioSelect.dispatchEvent(new Event('change'));
+            direccionEnvioSelect.value = String(data.direccion.id);
+            direccionEnvioSelect.dispatchEvent(new Event('change'));
+        }
 
         form.reset();
 
@@ -3248,12 +3258,22 @@ async function abrirDetalleVenta(ventaId){
                         <i class="bi bi-arrow-left-right me-1"></i>
                         Registrar cambio
                     </button>
+                    <button type="button" class="btn btn-sm btn-outline-primary rounded-pill" onclick="abrirEditorVentaLocal(${Number(ventaId)})">
+                        <i class="bi bi-pencil me-1"></i>
+                        Modificar venta
+                    </button>
+                    <button type="button" class="btn btn-sm btn-outline-danger rounded-pill" onclick="abrirEliminarVentaLocal(${Number(ventaId)})" ${data.tiene_cambios || data.tiene_notas_credito_activas ? 'title="Bloqueado por cambios o notas de crédito activas"' : ''}>
+                        <i class="bi bi-trash me-1"></i>
+                        Eliminar venta
+                    </button>
                 </div>
                 <small class="text-muted d-block mb-3" style="margin-top:-1rem;">
                     Imprimir el ticket de cambio no registra el cambio: para mover el stock usá "Registrar cambio".
                 </small>
 
                 <div id="cambio-venta" class="mb-4 d-none"></div>
+                <div id="editar-venta-local-box" class="mb-4 d-none"></div>
+                <div id="eliminar-venta-local-box" class="mb-4 d-none"></div>
 
             `
 
@@ -3371,6 +3391,21 @@ async function abrirDetalleVenta(ventaId){
                 html += `</div>`
             }
 
+            if((data.historial_modificaciones || []).length){
+                html += `<div class="mb-4"><div class="fw-bold mb-2">Historial de modificaciones</div>`
+                data.historial_modificaciones.forEach(h => {
+                    const diff = Number(h.diferencia_economica || 0)
+                    html += `
+                        <div class="rounded-4 p-3 mb-2" style="background:#faf7f2;">
+                            <small class="text-muted">${escHtml(h.fecha)}${h.usuario ? ` · ${escHtml(h.usuario)}` : ''}</small>
+                            <div class="small fw-bold">Total: ${formatoPesos(h.total_anterior)} → ${formatoPesos(h.total_nuevo)} (${diff > 0 ? '+' : ''}${formatoPesos(diff)})</div>
+                            ${h.motivo ? `<div class="small text-muted fst-italic">Motivo: ${escHtml(h.motivo)}</div>` : ''}
+                        </div>
+                    `
+                })
+                html += `</div>`
+            }
+
             html += `
 
                 <div class="mb-3" id="resumen-pago-venta">
@@ -3421,6 +3456,13 @@ async function abrirDetalleVenta(ventaId){
                         </span>
 
                     </div>
+
+                    ${Number(data.saldo_a_favor) > 0 ? `
+                    <div class="d-flex justify-content-between mt-1">
+                        <span class="text-primary fw-bold">Saldo a favor de la clienta</span>
+                        <span class="fw-bold text-primary">${formatoPesos(data.saldo_a_favor)}</span>
+                    </div>
+                    ` : ''}
 
                 </div>
 
@@ -3927,6 +3969,586 @@ async function registrarPago(ventaId){
         }
 
         alert(data.error || 'Error al registrar pago')
+    }
+}
+
+// ---- Modificar y eliminar VentaLocal (en 2 pasos: previsualizar y confirmar) ----
+let editorVentaLineas = []
+let editorVentaVariantes = []
+let editorVentaOpcionesFlex = []
+let editorVentaDireccionesCliente = []
+let editorVentaMetodoEntrega = 'local'
+let editorVentaDireccionId = ''
+let editorVentaPreview = null
+let eliminarVentaPreview = null
+
+function normZonaEditor(v){
+    return String(v || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim()
+}
+
+function opcionesFlexCompatiblesEditor(dirObj){
+    if(!editorVentaOpcionesFlex.length) return []
+    if(!dirObj) return editorVentaOpcionesFlex
+    const ubicacion = normZonaEditor(`${dirObj.ciudad || ''} ${dirObj.provincia || ''} ${dirObj.codigo_postal || ''}`)
+    return editorVentaOpcionesFlex.filter(op => {
+        const zonas = op.zonas || []
+        if(!zonas.length) return true
+        return zonas.some(z => ubicacion.includes(normZonaEditor(z)))
+    })
+}
+
+async function cargarDireccionesEditorVenta(clienteUserId, seleccionarId){
+    if(!clienteUserId){
+        editorVentaDireccionesCliente = []
+        return
+    }
+    const resp = await fetch(`/users/ajax/clientes/${clienteUserId}/direcciones/`)
+    const json = await resp.json()
+    editorVentaDireccionesCliente = json.direcciones || []
+    if(seleccionarId !== undefined && seleccionarId !== null){
+        editorVentaDireccionId = String(seleccionarId)
+    }
+    editorVentaPreview = null
+    if(window.editorVentaActivaId){
+        renderEditorVentaLocal(window.editorVentaActivaId)
+    }
+}
+
+function abrirAgregarDireccionDesdeEditor(clienteUserId){
+    if(!clienteUserId) return
+    window.modalDireccionOrigen = 'editar_venta'
+    window.editorVentaClienteUserId = clienteUserId
+    document.getElementById('direccion-cliente-id').value = clienteUserId
+    bootstrap.Modal.getOrCreateInstance(
+        document.getElementById('modalNuevaDireccionVenta')
+    ).show()
+}
+
+async function abrirEditorVentaLocal(ventaId){
+    const caja = document.getElementById('editar-venta-local-box')
+    const cajaElim = document.getElementById('eliminar-venta-local-box')
+    const data = window.detalleVentaActual || {}
+    if(!caja || !data.modificar_url) return
+    if(cajaElim) cajaElim.classList.add('d-none')
+    window.editorVentaActivaId = ventaId
+    window.editorVentaClienteUserId = data.cliente_user_id || null
+    editorVentaPreview = null
+    caja.classList.remove('d-none')
+    caja.innerHTML = '<div class="rounded-4 p-3" style="background:#faf7f2;">Cargando editor...</div>'
+
+    const promesas = [fetch(data.modificar_url).then(r => r.json())]
+    if(data.cliente_user_id){
+        promesas.push(fetch(`/users/ajax/clientes/${data.cliente_user_id}/direcciones/`).then(r => r.json()))
+    }
+    const [cat, dirsResp] = await Promise.all(promesas)
+    editorVentaVariantes = cat.variantes || []
+    editorVentaOpcionesFlex = cat.opciones_flex || []
+    editorVentaLineas = (data.productos || []).map(p => ({
+        item_id: p.id,
+        variante_id: p.variante_id,
+        color: p.color_nombre || p.color || '',
+        producto: p.producto,
+        talle: p.talle,
+        cantidad: p.cantidad,
+        precio_unitario: p.precio_unitario
+    }))
+    editorVentaDireccionesCliente = (dirsResp && dirsResp.direcciones) ? dirsResp.direcciones : []
+    editorVentaMetodoEntrega = data.tiene_envio ? 'envio' : 'local'
+    editorVentaDireccionId = data.direccion_id ? String(data.direccion_id) : ''
+    renderEditorVentaLocal(ventaId)
+}
+
+function calcularResumenEnvioVivoEditor(data, dirSelObj){
+    const costoOriginal = Number(data.costo_envio || 0)
+    if(!dirSelObj){
+        return { estado: 'sin_direccion', costoOriginal }
+    }
+    const mismaDireccion = String(dirSelObj.id) === String(data.direccion_id || '')
+    const compatibles = opcionesFlexCompatiblesEditor(dirSelObj)
+    if(!editorVentaOpcionesFlex.length){
+        return {
+            estado: 'ok',
+            costoOriginal,
+            costoNuevo: costoOriginal,
+            diferenciaEnvio: 0,
+            detalle: data.opcion_flex_nombre || 'Envío',
+            mismaDireccion
+        }
+    }
+    if(!compatibles.length){
+        return {
+            estado: 'fuera_zona',
+            costoOriginal,
+            error: 'Esta dirección no está dentro de ninguna zona de envío configurada; no se puede calcular el costo.'
+        }
+    }
+    const elegida = (mismaDireccion && compatibles.find(op => String(op.id) === String(data.opcion_flex_id)))
+        || compatibles[0]
+    const costoNuevo = Number(elegida.precio || 0)
+    const diferenciaEnvio = costoNuevo - costoOriginal
+    const descuentoPct = Number(data.descuento_pago_porcentaje || 0)
+    const impactoTotal = Math.round((diferenciaEnvio * (100 - descuentoPct) / 100) * 100) / 100
+    const nuevoTotalEstimado = Math.round((Number(data.total || 0) + impactoTotal) * 100) / 100
+    const pagado = Number(data.pagado || 0)
+    const nuevoPendiente = Math.max(0, Math.round((nuevoTotalEstimado - pagado) * 100) / 100)
+    const nuevoAFavor = Math.max(0, Math.round((pagado - nuevoTotalEstimado) * 100) / 100)
+    return {
+        estado: 'ok',
+        costoOriginal,
+        costoNuevo,
+        diferenciaEnvio,
+        impactoTotal,
+        nuevoTotalEstimado,
+        nuevoPendiente,
+        nuevoAFavor,
+        detalle: elegida.nombre,
+        mismaDireccion
+    }
+}
+
+function renderEditorVentaLocal(ventaId){
+    const caja = document.getElementById('editar-venta-local-box')
+    const data = window.detalleVentaActual || {}
+    const filas = editorVentaLineas.map((l, idx) => {
+        const valorActual = `${l.variante_id}|${l.color || ''}`
+        const existe = editorVentaVariantes.some(v => v.valor.toLowerCase() === valorActual.toLowerCase())
+        const optActual = existe ? '' : `<option value="${escHtml(valorActual)}" selected>${escHtml(l.producto)} - Talle ${escHtml(l.talle)}${l.color ? ' - ' + escHtml(l.color) : ''} (actual)</option>`
+        const opts = editorVentaVariantes.map(v => `<option value="${escHtml(v.valor)}" ${v.valor.toLowerCase() === valorActual.toLowerCase() ? 'selected' : ''}>${escHtml(v.etiqueta)}</option>`).join('')
+        return `
+            <div class="d-flex gap-2 align-items-center mb-2 flex-wrap">
+                <select class="form-select form-select-sm" style="flex:1 1 220px;" onchange="cambiarVarianteEditorVenta(${ventaId}, ${idx}, this.value)">${optActual}${opts}</select>
+                <input type="number" class="form-control form-control-sm" style="width:76px;" min="1" value="${l.cantidad}" onchange="cambiarCantidadEditorVenta(${ventaId}, ${idx}, this.value)">
+                <span class="small text-muted">${formatoPesos(l.precio_unitario)}</span>
+                <button type="button" class="btn btn-sm btn-outline-danger" onclick="quitarLineaEditorVenta(${ventaId}, ${idx})"><i class="bi bi-trash"></i></button>
+            </div>
+        `
+    }).join('')
+
+    const optsNuevos = editorVentaVariantes.map(v => `<option value="${escHtml(v.valor)}">${escHtml(v.etiqueta)}</option>`).join('')
+    const optsDirecciones = editorVentaDireccionesCliente.map(d => (
+        `<option value="${escHtml(d.id)}" ${String(d.id) === String(editorVentaDireccionId) ? 'selected' : ''}>${escHtml(d.texto)}</option>`
+    )).join('')
+    const dirSelObj = editorVentaDireccionesCliente.find(d => String(d.id) === String(editorVentaDireccionId))
+    let resumenEnvioHtml = ''
+    if(editorVentaMetodoEntrega === 'envio'){
+        const calculoEnvio = calcularResumenEnvioVivoEditor(data, dirSelObj)
+        const cambioDesdeLocal = !data.tiene_envio
+        if(calculoEnvio.estado === 'fuera_zona'){
+            resumenEnvioHtml = `
+                <div class="alert alert-danger py-2 px-3 small mt-2 mb-0">
+                    <i class="bi bi-exclamation-triangle me-1"></i>${escHtml(calculoEnvio.error)}
+                </div>
+            `
+        } else if(calculoEnvio.estado === 'ok' && (!calculoEnvio.mismaDireccion || cambioDesdeLocal)){
+            const diff = calculoEnvio.diferenciaEnvio
+            const mensajeDiferencia = diff > 0
+                ? `<div class="fw-bold mt-1" style="color:#6E0E2E;">La clienta debe pagar ${formatoPesos(calculoEnvio.impactoTotal)} de diferencia (saldo pendiente: ${formatoPesos(calculoEnvio.nuevoPendiente)}).</div>`
+                : (diff < 0
+                    ? `<div class="fw-bold mt-1 text-primary">El envío sale ${formatoPesos(Math.abs(calculoEnvio.impactoTotal))} menos.${calculoEnvio.nuevoAFavor > 0 ? ` Queda saldo a favor de la clienta: ${formatoPesos(calculoEnvio.nuevoAFavor)}.` : ` Nuevo saldo pendiente: ${formatoPesos(calculoEnvio.nuevoPendiente)}.`}</div>`
+                    : `<div class="mt-1 text-success fw-bold">Sin diferencia de envío ($0,00).</div>`)
+            resumenEnvioHtml = `
+                <div class="rounded-3 p-2 px-3 mt-2 small" style="background:#faf7f0;border:1px solid #e8dfd4;">
+                    <div><strong>Envío original:</strong> ${formatoPesos(calculoEnvio.costoOriginal)}</div>
+                    <div><strong>Nuevo envío (${escHtml(calculoEnvio.detalle)}):</strong> ${formatoPesos(calculoEnvio.costoNuevo)}</div>
+                    <div><strong>Diferencia de envío:</strong> ${diff > 0 ? `+${formatoPesos(diff)}` : (diff < 0 ? `-${formatoPesos(Math.abs(diff))}` : '$0,00')}</div>
+                    ${mensajeDiferencia}
+                </div>
+            `
+        } else if(calculoEnvio.estado === 'ok'){
+            resumenEnvioHtml = `
+                <div class="text-muted mt-2" style="font-size:0.75rem;">
+                    Envío actual: <strong>${formatoPesos(calculoEnvio.costoOriginal)}</strong> (${escHtml(calculoEnvio.detalle)}). Al elegir otra dirección o pulsar "Recalcular envío" se calcula si hay diferencia.
+                </div>
+            `
+        }
+    } else if(data.tiene_envio && Number(data.costo_envio || 0) > 0){
+        const descuentoPct = Number(data.descuento_pago_porcentaje || 0)
+        const ahorro = Math.round((Number(data.costo_envio) * (100 - descuentoPct) / 100) * 100) / 100
+        resumenEnvioHtml = `
+            <div class="rounded-3 p-2 px-3 mt-2 small" style="background:#faf7f0;border:1px solid #e8dfd4;">
+                <div><strong>Envío original:</strong> ${formatoPesos(data.costo_envio)} → <strong>Nuevo envío:</strong> $0,00 (Retiro en local)</div>
+                <div class="fw-bold mt-1 text-primary">El envío sale ${formatoPesos(ahorro)} menos al pasar a retiro en local.</div>
+            </div>
+        `
+    }
+    const direccionHtml = `
+        <div class="border rounded-4 p-3 mb-3 bg-white">
+            <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+                <div class="small fw-bold" style="color:#6E0E2E;"><i class="bi bi-truck me-1"></i>Entrega y dirección</div>
+                ${editorVentaMetodoEntrega === 'envio' ? `
+                <button type="button" class="btn btn-sm btn-soft" onclick="abrirAgregarDireccionDesdeEditor(${Number(data.cliente_user_id)})">
+                    <i class="bi bi-plus-lg me-1"></i>Agregar dirección
+                </button>` : ''}
+            </div>
+            <div class="mb-2">
+                <select id="editor-venta-entrega-select" class="form-select form-select-sm" onchange="cambiarEntregaEditorVenta(${ventaId}, this.value)">
+                    <option value="local" ${editorVentaMetodoEntrega === 'local' ? 'selected' : ''}>Retiro en local</option>
+                    <option value="envio" ${editorVentaMetodoEntrega === 'envio' ? 'selected' : ''}>Con envío</option>
+                </select>
+            </div>
+            ${editorVentaMetodoEntrega === 'envio' ? `
+            <div class="d-flex gap-2 flex-wrap align-items-center">
+                <select id="editor-venta-dir-select" class="form-select form-select-sm" style="flex:1 1 220px;" onchange="seleccionarDireccionEditorVenta(${ventaId}, this.value)">
+                    <option value="">${editorVentaDireccionesCliente.length ? '-- Seleccionar dirección registrada del cliente --' : 'El cliente no tiene direcciones guardadas'}</option>
+                    ${optsDirecciones}
+                </select>
+                <button type="button" id="btn-recalcular-envio-venta" class="btn btn-sm btn-outline-dark" onclick="recalcularEnvioEditorVenta(${ventaId})">
+                    <i class="bi bi-calculator me-1"></i>Recalcular envío
+                </button>
+            </div>` : (data.tiene_envio ? `
+            <div>
+                <button type="button" id="btn-recalcular-envio-venta" class="btn btn-sm btn-outline-dark" onclick="recalcularEnvioEditorVenta(${ventaId})">
+                    <i class="bi bi-calculator me-1"></i>Recalcular envío
+                </button>
+            </div>` : '')}
+            <div id="editor-venta-envio-resumen">${resumenEnvioHtml}</div>
+        </div>
+    `
+    caja.innerHTML = `
+        <div class="rounded-4 p-3 border" style="background:#faf7f2;">
+            <div class="d-flex justify-content-between align-items-center mb-2">
+                <strong style="color:#6E0E2E;">Modificar venta local #${ventaId}</strong>
+                <button type="button" class="btn-close btn-sm" onclick="document.getElementById('editar-venta-local-box').classList.add('d-none')"></button>
+            </div>
+            <div id="editar-venta-error" class="alert alert-danger d-none py-2 small"></div>
+            ${filas}
+            <div class="d-flex gap-2 mt-2 mb-3 flex-wrap">
+                <select id="editor-venta-agregar-var" class="form-select form-select-sm" style="flex:1 1 220px;">
+                    <option value="">+ Agregar producto con stock...</option>
+                    ${optsNuevos}
+                </select>
+                <input type="number" id="editor-venta-agregar-cant" class="form-control form-control-sm" style="width:76px;" min="1" value="1">
+                <button type="button" class="btn btn-sm btn-dark" onclick="agregarLineaEditorVenta(${ventaId})">Agregar</button>
+            </div>
+            ${direccionHtml}
+            <div class="mb-2">
+                <label class="form-label small fw-bold mb-1">Motivo de la modificación (opcional)</label>
+                <input type="text" id="editor-venta-motivo" class="form-control form-control-sm" placeholder="Ej: Corrección de talle, cantidad o dirección de entrega (opcional)">
+            </div>
+            <button type="button" class="btn btn-sm btn-gold" onclick="previsualizarModificacionVenta(${ventaId})">Revisar cambios</button>
+            <div id="editor-venta-preview" class="mt-3 d-none"></div>
+        </div>
+    `
+}
+
+function cambiarEntregaEditorVenta(ventaId, metodo){
+    editorVentaMetodoEntrega = metodo === 'envio' ? 'envio' : 'local'
+    editorVentaPreview = null
+    renderEditorVentaLocal(ventaId)
+}
+
+function seleccionarDireccionEditorVenta(ventaId, direccionId){
+    editorVentaDireccionId = direccionId || ''
+    editorVentaPreview = null
+    renderEditorVentaLocal(ventaId)
+}
+
+async function recalcularEnvioEditorVenta(ventaId){
+    const data = window.detalleVentaActual || {}
+    const cajaResumen = document.getElementById('editor-venta-envio-resumen')
+    const btn = document.getElementById('btn-recalcular-envio-venta')
+    if(!cajaResumen || !data.modificar_url) return
+    if(editorVentaMetodoEntrega === 'envio' && !editorVentaDireccionId){
+        cajaResumen.innerHTML = '<div class="alert alert-warning py-2 px-3 small mt-2 mb-0">Seleccioná una dirección antes de recalcular el envío.</div>'
+        return
+    }
+    const sinCambioEntrega = (
+        (editorVentaMetodoEntrega === 'local' && !data.tiene_envio)
+        || (editorVentaMetodoEntrega === 'envio' && data.tiene_envio && String(editorVentaDireccionId) === String(data.direccion_id || ''))
+    )
+    if(sinCambioEntrega){
+        cajaResumen.innerHTML = `
+            <div class="rounded-3 p-2 px-3 mt-2 small" style="background:#faf7f0;border:1px solid #e8dfd4;">
+                <div><strong>Envío original:</strong> ${formatoPesos(data.costo_envio || 0)}</div>
+                <div><strong>Nuevo envío:</strong> ${formatoPesos(data.costo_envio || 0)}</div>
+                <div class="text-success fw-bold mt-1">Sin diferencia de envío ($0,00).</div>
+            </div>
+        `
+        return
+    }
+    if(btn) btn.disabled = true
+    try {
+        const resp = await fetch(data.modificar_url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
+            body: JSON.stringify({
+                confirmar: false,
+                metodo_entrega: editorVentaMetodoEntrega,
+                ...(editorVentaMetodoEntrega === 'envio' ? { direccion: { direccion_id: editorVentaDireccionId } } : {})
+            })
+        })
+        const res = await resp.json()
+        if(!resp.ok || !res.success){
+            cajaResumen.innerHTML = `<div class="alert alert-danger py-2 px-3 small mt-2 mb-0">${escHtml(res.error || 'No se pudo recalcular el envío.')}</div>`
+            return
+        }
+        const dirRes = res.resumen.direccion || {}
+        const eco = res.resumen.economico || {}
+        const diffEnv = Number(dirRes.diferencia_envio || 0)
+        const diffEco = Number(eco.diferencia_economica || 0)
+        let mensaje = '<div class="text-success fw-bold mt-1">Sin diferencia de envío ($0,00).</div>'
+        if(diffEnv > 0){
+            mensaje = `<div class="fw-bold mt-1" style="color:#6E0E2E;">La clienta debe pagar ${formatoPesos(diffEco > 0 ? diffEco : diffEnv)} de diferencia (saldo pendiente: ${formatoPesos(eco.saldo_pendiente)}).</div>`
+        } else if(diffEnv < 0){
+            const ahorro = Math.abs(diffEco < 0 ? diffEco : diffEnv)
+            const extraAFavor = Number(eco.saldo_a_favor || 0) > 0
+                ? ` Queda un saldo a favor de la clienta de ${formatoPesos(eco.saldo_a_favor)}.`
+                : ` Se descuenta del saldo pendiente (nuevo pendiente: ${formatoPesos(eco.saldo_pendiente)}).`
+            mensaje = `<div class="fw-bold mt-1 text-primary">El envío sale ${formatoPesos(ahorro)} menos.${extraAFavor}</div>`
+        }
+        cajaResumen.innerHTML = `
+            <div class="rounded-3 p-2 px-3 mt-2 small" style="background:#faf7f0;border:1px solid #e8dfd4;">
+                <div><strong>Envío original:</strong> ${formatoPesos(dirRes.costo_envio_original)}</div>
+                <div><strong>Nuevo envío (${escHtml(dirRes.detalle_envio || 'Envío')}):</strong> ${formatoPesos(dirRes.costo_envio_nuevo)}</div>
+                <div><strong>Diferencia:</strong> ${diffEnv > 0 ? `+${formatoPesos(diffEnv)}` : (diffEnv < 0 ? `-${formatoPesos(Math.abs(diffEnv))}` : '$0,00')}</div>
+                ${mensaje}
+            </div>
+        `
+    } catch (e) {
+        cajaResumen.innerHTML = '<div class="alert alert-danger py-2 px-3 small mt-2 mb-0">Error de conexión al recalcular el envío.</div>'
+    } finally {
+        if(btn) btn.disabled = false
+    }
+}
+
+function cambiarVarianteEditorVenta(ventaId, idx, val){
+    const [vid, color = ''] = val.split('|')
+    const opt = editorVentaVariantes.find(v => v.valor === val)
+    editorVentaLineas[idx].variante_id = Number(vid)
+    editorVentaLineas[idx].color = color
+    if(opt){ editorVentaLineas[idx].precio_unitario = opt.precio }
+    editorVentaPreview = null
+    renderEditorVentaLocal(ventaId)
+}
+function cambiarCantidadEditorVenta(ventaId, idx, val){
+    editorVentaLineas[idx].cantidad = Math.max(1, parseInt(val || '1', 10) || 1)
+    editorVentaPreview = null
+}
+function quitarLineaEditorVenta(ventaId, idx){
+    editorVentaLineas.splice(idx, 1)
+    editorVentaPreview = null
+    renderEditorVentaLocal(ventaId)
+}
+function agregarLineaEditorVenta(ventaId){
+    const sel = document.getElementById('editor-venta-agregar-var')
+    const cant = Math.max(1, parseInt(document.getElementById('editor-venta-agregar-cant').value || '1', 10) || 1)
+    if(!sel.value) return
+    const [vid, color = ''] = sel.value.split('|')
+    const opt = editorVentaVariantes.find(v => v.valor === sel.value)
+    editorVentaLineas.push({
+        item_id: null,
+        variante_id: Number(vid),
+        color: color,
+        producto: opt ? opt.etiqueta : '',
+        talle: '',
+        cantidad: cant,
+        precio_unitario: opt ? opt.precio : 0
+    })
+    editorVentaPreview = null
+    renderEditorVentaLocal(ventaId)
+}
+
+async function previsualizarModificacionVenta(ventaId){
+    const data = window.detalleVentaActual || {}
+    const errBox = document.getElementById('editar-venta-error')
+    const prevBox = document.getElementById('editor-venta-preview')
+    errBox.classList.add('d-none')
+    const payload = {
+        confirmar: false,
+        metodo_entrega: editorVentaMetodoEntrega,
+        items: editorVentaLineas.map(l => ({
+            item_id: l.item_id,
+            variante_id: l.variante_id,
+            color: l.color,
+            cantidad: l.cantidad
+        })),
+        ...(editorVentaMetodoEntrega === 'envio' && editorVentaDireccionId ? {
+            direccion: { direccion_id: editorVentaDireccionId }
+        } : {})
+    }
+    try {
+        const resp = await fetch(data.modificar_url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
+            body: JSON.stringify(payload)
+        })
+        const res = await resp.json()
+        if(!resp.ok || !res.success){
+            errBox.textContent = res.error || 'No se pudo previsualizar la modificación.'
+            errBox.classList.remove('d-none')
+            prevBox.classList.add('d-none')
+            return
+        }
+        editorVentaPreview = { operacion_id: res.operacion_id, estado_hash: res.estado_hash, payload }
+        const eco = res.resumen.economico
+        const dirRes = res.resumen.direccion || {}
+        const diffEnv = Number(dirRes.diferencia_envio || 0)
+        const dirPreviewHtml = (dirRes.direccion_modificada || dirRes.envio_modificado) ? `
+            <div class="mb-2">
+                ${dirRes.direccion_modificada ? `<div><strong>Dirección de envío:</strong> ${escHtml(dirRes.texto_anterior || 'Sin dirección')} → <strong>${escHtml(dirRes.texto_nuevo)}</strong></div>` : ''}
+                <div><strong>Envío (${escHtml(dirRes.detalle_envio || 'Envío')}):</strong> ${formatoPesos(dirRes.costo_envio_original)} → <strong>${formatoPesos(dirRes.costo_envio_nuevo)}</strong>
+                (${diffEnv > 0 ? `+${formatoPesos(diffEnv)}` : (diffEnv < 0 ? `-${formatoPesos(Math.abs(diffEnv))}` : 'Sin diferencia')})</div>
+            </div>
+        ` : ''
+        const stockHtml = (res.resumen.movimientos_stock || []).map(m => `<li>${m.accion === 'descuento' ? 'Descontar' : 'Restituir'} ${m.cantidad} × ${escHtml(m.producto)} (${escHtml(m.talle)}${m.color ? ', ' + escHtml(m.color) : ''})</li>`).join('') || '<li>Sin movimientos de stock</li>'
+        prevBox.innerHTML = `
+            <div class="p-3 rounded-4 bg-white border border-warning small">
+                <div class="fw-bold mb-1">Resumen de cambios</div>
+                ${dirPreviewHtml}
+                <ul class="mb-2 ps-3">${stockHtml}</ul>
+                <div>Total original: <strong>${formatoPesos(eco.total_anterior)}</strong> → Nuevo total: <strong>${formatoPesos(eco.total_nuevo)}</strong></div>
+                <div>Cobrado: <strong>${formatoPesos(eco.monto_pagado)}</strong> · Saldo pendiente: <strong>${formatoPesos(eco.saldo_pendiente)}</strong>${Number(eco.saldo_a_favor) > 0 ? ` · <span class="text-primary fw-bold">Saldo a favor: ${formatoPesos(eco.saldo_a_favor)}</span>` : ''}</div>
+                <button type="button" class="btn btn-sm btn-dark mt-2" onclick="confirmarModificacionVenta(${ventaId})">Confirmar modificación</button>
+            </div>
+        `
+        prevBox.classList.remove('d-none')
+    } catch (e) {
+        errBox.textContent = 'Error de conexión al revisar los cambios.'
+        errBox.classList.remove('d-none')
+        prevBox.classList.add('d-none')
+    }
+}
+
+async function confirmarModificacionVenta(ventaId){
+    if(!editorVentaPreview) return
+    const data = window.detalleVentaActual || {}
+    const errBox = document.getElementById('editar-venta-error')
+    const motivo = (document.getElementById('editor-venta-motivo').value || '').trim()
+    errBox.classList.add('d-none')
+    try {
+        const resp = await fetch(data.modificar_url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
+            body: JSON.stringify({
+                ...editorVentaPreview.payload,
+                confirmar: true,
+                operacion_id: editorVentaPreview.operacion_id,
+                estado_hash: editorVentaPreview.estado_hash,
+                motivo: motivo
+            })
+        })
+        const res = await resp.json()
+        if(!resp.ok || !res.success){
+            errBox.textContent = res.error || 'No se pudo guardar la modificación.'
+            errBox.classList.remove('d-none')
+            return
+        }
+        window.recargarVentasAlCerrarDetalle = true
+        await abrirDetalleVenta(ventaId)
+    } catch (e) {
+        errBox.textContent = 'Error de conexión al guardar la modificación.'
+        errBox.classList.remove('d-none')
+    }
+}
+
+async function abrirEliminarVentaLocal(ventaId){
+    const caja = document.getElementById('eliminar-venta-local-box')
+    const cajaEdit = document.getElementById('editar-venta-local-box')
+    const data = window.detalleVentaActual || {}
+    if(!caja || !data.eliminar_url) return
+    if(cajaEdit) cajaEdit.classList.add('d-none')
+    eliminarVentaPreview = null
+    caja.classList.remove('d-none')
+    caja.innerHTML = '<div class="rounded-4 p-3 border border-danger" style="background:#fff5f5;">Verificando elegibilidad y stock a restituir...</div>'
+
+    const resp = await fetch(data.eliminar_url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
+        body: JSON.stringify({ confirmar: false })
+    })
+    const res = await resp.json()
+    if(!resp.ok || !res.success){
+        caja.innerHTML = `
+            <div class="rounded-4 p-3 border border-danger small" style="background:#fff5f5;">
+                <div class="fw-bold text-danger mb-1">No se puede eliminar esta venta local</div>
+                <div>${escHtml(res.error || 'Operación no permitida.')}</div>
+                <button type="button" class="btn btn-sm btn-outline-secondary mt-2" onclick="document.getElementById('eliminar-venta-local-box').classList.add('d-none')">Cerrar</button>
+            </div>
+        `
+        return
+    }
+
+    eliminarVentaPreview = { operacion_id: res.operacion_id, estado_hash: res.estado_hash, resumen: res.resumen }
+    const r = res.resumen
+    const stockHtml = (r.movimientos_stock || []).map(m => `<li>+${m.cantidad} × ${escHtml(m.producto)} (${escHtml(m.talle)}${m.color ? ', ' + escHtml(m.color) : ''})</li>`).join('')
+    const pagosHtml = r.tiene_pagos ? `
+        <div class="alert alert-warning py-2 px-3 small mt-2 mb-2">
+            <strong>Atención: esta venta tiene pagos cobrados (${formatoPesos(r.monto_pagado)}).</strong>
+            Eliminar la venta <strong>no devuelve el dinero automáticamente</strong> ni borra los registros financieros. Indicá qué ocurrió con el dinero:
+            <ul class="mb-1 mt-1 ps-3">${(r.pagos || []).map(p => `<li>${escHtml(p.fecha)} · ${escHtml(p.metodo_pago)} · ${formatoPesos(p.monto)}</li>`).join('')}</ul>
+            <select id="elim-estado-conciliacion" class="form-select form-select-sm mt-2">
+                <option value="">-- Seleccionar estado del dinero cobrado --</option>
+                <option value="pendiente_reintegro">Pendiente de reintegro</option>
+                <option value="reintegrado">Reintegrado manualmente</option>
+                <option value="acreditado">Resuelto con crédito</option>
+            </select>
+            <input type="text" id="elim-obs-conciliacion" class="form-control form-control-sm mt-2" placeholder="Observación (obligatoria si fue reintegrado o resuelto con crédito)">
+        </div>
+    ` : ''
+
+    caja.innerHTML = `
+        <div class="rounded-4 p-3 border border-danger small" style="background:#fff5f5;">
+            <div class="d-flex justify-content-between align-items-center mb-2">
+                <strong class="text-danger">Confirmar eliminación de venta local #${ventaId}</strong>
+                <button type="button" class="btn-close btn-sm" onclick="document.getElementById('eliminar-venta-local-box').classList.add('d-none')"></button>
+            </div>
+            <div id="elim-venta-error" class="alert alert-danger d-none py-2 small"></div>
+            <div>La venta desaparecerá del listado, deudas y estadísticas vigentes, y se restituirá este stock exacto:</div>
+            <ul class="mt-1 mb-2 ps-3">${stockHtml}</ul>
+            ${Number(r.saldo_pendiente_a_descontar) > 0 ? `<div>Deuda que se descontará de la clienta: <strong>${formatoPesos(r.saldo_pendiente_a_descontar)}</strong></div>` : ''}
+            ${pagosHtml}
+            <div class="mt-2 mb-2">
+                <label class="form-label small fw-bold mb-1">Motivo de la eliminación (obligatorio)</label>
+                <input type="text" id="elim-venta-motivo" class="form-control form-control-sm" placeholder="Ej: Venta cargada por error">
+            </div>
+            <div class="d-flex gap-2 mt-2">
+                <button type="button" id="btn-confirmar-elim-venta" class="btn btn-sm btn-danger" onclick="confirmarEliminacionVenta(${ventaId})">Eliminar venta y restituir stock</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary" onclick="document.getElementById('eliminar-venta-local-box').classList.add('d-none')">Cancelar</button>
+            </div>
+        </div>
+    `
+}
+
+async function confirmarEliminacionVenta(ventaId){
+    if(!eliminarVentaPreview) return
+    const data = window.detalleVentaActual || {}
+    const errBox = document.getElementById('elim-venta-error')
+    const motivo = (document.getElementById('elim-venta-motivo').value || '').trim()
+    const estadoConc = document.getElementById('elim-estado-conciliacion')?.value || ''
+    const obsConc = (document.getElementById('elim-obs-conciliacion')?.value || '').trim()
+    errBox.classList.add('d-none')
+    if(!motivo){
+        errBox.textContent = 'Indicá el motivo de la eliminación.'
+        errBox.classList.remove('d-none')
+        return
+    }
+    const btn = document.getElementById('btn-confirmar-elim-venta')
+    btn.disabled = true
+    try {
+        const resp = await fetch(data.eliminar_url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
+            body: JSON.stringify({
+                confirmar: true,
+                operacion_id: eliminarVentaPreview.operacion_id,
+                estado_hash: eliminarVentaPreview.estado_hash,
+                motivo: motivo,
+                estado_conciliacion: estadoConc,
+                observacion_conciliacion: obsConc
+            })
+        })
+        const res = await resp.json()
+        if(!resp.ok || !res.success){
+            errBox.textContent = res.error || 'No se pudo eliminar la venta.'
+            errBox.classList.remove('d-none')
+            btn.disabled = false
+            return
+        }
+        window.location.reload()
+    } catch (e) {
+        errBox.textContent = 'Error de conexión al eliminar la venta.'
+        errBox.classList.remove('d-none')
+        btn.disabled = false
     }
 }
 </script>

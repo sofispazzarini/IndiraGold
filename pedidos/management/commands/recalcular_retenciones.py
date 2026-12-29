@@ -67,7 +67,9 @@ class Command(BaseCommand):
             pedido__estado__in=Pedido.ESTADOS_CON_STOCK_DESCONTADO,
         ).select_related('pedido').order_by('fecha', 'pk')
         ventas_local = PagoVentaLocal.objects.filter(
-            metodo_pago__isnull=True, fecha__lt=_inicio(INICIO_RETENCION_POR_COBRO),
+            metodo_pago__isnull=True,
+            fecha__lt=_inicio(INICIO_RETENCION_POR_COBRO),
+            venta__eliminada=False,
         ).select_related('venta').order_by('fecha', 'pk')
         if options['desde']:
             desde = _inicio(_fecha(options['desde']))

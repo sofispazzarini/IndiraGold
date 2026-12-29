@@ -278,96 +278,136 @@
     </div>
 </div>
 
-<form method="post">
+<form id="formEditarPedido" method="post">
     {% csrf_token %}
+    <div id="editar-pedido-error" class="alert alert-danger d-none mb-3" style="border-radius:12px;"></div>
     <div class="body-grid">
         <div>
-            <div class="card-section">
+            <div class="card-section mb-4">
                 <div class="card-head">
                     <i class="bi bi-bag-check"></i>
-                    <span class="card-head-title">Items del pedido</span>
+                    <span class="card-head-title">Productos del pedido</span>
                 </div>
                 <div class="items-table-wrap">
-                <table class="items-table">
-                    <thead>
-                        <tr>
-                            <th>Producto</th>
-                            <th>Variante</th>
-                            <th>Cant.</th>
-                            <th>P. Unit.</th>
-                            <th>Subtotal</th>
-                            <th>Quitar</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        {% for item in items %}
-                        <tr>
-                            <td>
-                                <div class="item-name">{{ item.variante.producto.nombre }}</div>
-                                <div class="item-sku">{{ item.variante.producto.codigo }}</div>
-                            </td>
-                            <td>
-                                <span class="item-variant">Talle {{ item.variante.talle.nombre }}</span>
-                                {% if item.color_nombre %}
-                                    <div class="item-colors" style="display:flex;align-items:center;gap:5px;">
-                                        {% if '#' in item.color_nombre %}
-                                            <span style="display:inline-block;width:16px;height:16px;background-color:{{ item.color_nombre }};border-radius:50%;border:1px solid #ccc;"></span>
-                                        {% else %}
-                                            <i class="bi bi-palette"></i> {{ item.color_nombre|title }}
-                                        {% endif %}
-                                    </div>
-                                {% else %}
-                                    {% with colores=item.variante.colores.all %}
-                                        {% if colores %}
-                                        <div class="item-colors" style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
-                                            {% for color in colores %}
-                                                <span style="display:inline-block;width:16px;height:16px;background-color:{{ color.codigo_hex }};border-radius:50%;border:1px solid #ccc;" title="{{ color.nombre }}"></span>
-                                            {% endfor %}
-                                        </div>
-                                        {% endif %}
-                                    {% endwith %}
-                                {% endif %}
-                            </td>
-                            <td>
-                                <input type="number" name="cantidad_{{ item.id }}" value="{{ item.cantidad }}" min="1" class="modern-input">
-                            </td>
-                            <td class="item-price">{{ item.precio_unitario|pesos }}</td>
-                            <td class="item-subtotal">{{ item.precio_total|pesos }}</td>
-                            <td>
-                                <label class="delete-label">
-                                    <input type="checkbox" name="eliminar_item" value="{{ item.id }}" class="delete-check">
-                                    <i class="bi bi-trash"></i>
-                                </label>
-                            </td>
-                        </tr>
-                        {% empty %}
-                        <tr>
-                            <td colspan="6" style="text-align:center;color:#9c8c7c;padding:2rem;">Sin items en este pedido</td>
-                        </tr>
-                        {% endfor %}
-                    </tbody>
-                </table>
+                    <table class="items-table">
+                        <thead>
+                            <tr>
+                                <th>Producto / Variante</th>
+                                <th>Cant.</th>
+                                <th>P. Unit.</th>
+                                <th>Subtotal</th>
+                                <th>Quitar</th>
+                            </tr>
+                        </thead>
+                        <tbody id="tabla-items-pedido"></tbody>
+                    </table>
                 </div>
 
                 <div class="add-item-section">
                     <div class="add-item-title">
-                        <i class="bi bi-plus-circle"></i> Agregar nuevo item
+                        <i class="bi bi-plus-circle"></i> Agregar producto
                     </div>
                     <div class="add-item-grid">
                         <div>
-                            <label class="field-label">Variante</label>
-                            <select name="nueva_variante_id" class="modern-select">
-                                <option value="">-- Seleccionar producto --</option>
+                            <label class="field-label">Producto / Talle / Color</label>
+                            <select id="agregar-variante-select" name="nueva_variante_id" class="modern-select">
+                                <option value="">-- Seleccionar producto con stock --</option>
                                 {% for variante in variantes_disponibles %}
-                                <option value="{{ variante.valor }}">{{ variante.etiqueta }}</option>
+                                <option value="{{ variante.valor }}" data-precio="{{ variante.precio }}">{{ variante.etiqueta }}</option>
                                 {% endfor %}
                             </select>
                         </div>
                         <div>
                             <label class="field-label">Cantidad</label>
-                            <input type="number" name="nueva_cantidad" min="1" value="1" class="modern-input" style="width:100%;">
+                            <input type="number" id="agregar-cantidad-input" name="nueva_cantidad" min="1" value="1" class="modern-input" style="width:100%;">
                         </div>
                     </div>
+                    <button type="button" id="btn-agregar-linea-pedido" class="btn-submit" style="margin-top:0.85rem;background:#1a1612;padding:0.55rem 1.2rem;width:auto;">
+                        <i class="bi bi-plus-lg"></i> Sumar a la lista
+                    </button>
+                </div>
+            </div>
+
+            <div class="card-section">
+                <div class="card-head">
+                    <i class="bi bi-truck"></i>
+                    <span class="card-head-title">Entrega, dirección y recálculo de envío</span>
+                </div>
+                <div class="card-body-content" style="display:flex;flex-direction:column;gap:0.9rem;">
+                    <div style="font-size:0.8rem;color:#5c4f43;background:#faf7f0;padding:0.75rem 1rem;border-radius:10px;">
+                        <strong>Entrega original:</strong> {{ pedido.get_metodo_entrega_display }} · Envío: {{ pedido.costo_envio|pesos }}
+                        {% if direccion_actual.calle_numero or direccion_actual.localidad %}
+                        · {{ direccion_actual.calle_numero }}{% if direccion_actual.localidad %}, {{ direccion_actual.localidad }}{% endif %}{% if direccion_actual.provincia %}, {{ direccion_actual.provincia }}{% endif %}{% if direccion_actual.codigo_postal %} (CP {{ direccion_actual.codigo_postal }}){% endif %}
+                        {% endif %}
+                    </div>
+
+                    <div>
+                        <label class="field-label">Modalidad de entrega</label>
+                        <select id="envio-metodo-entrega" class="modern-select">
+                            <option value="local" {% if pedido.metodo_entrega == 'local' %}selected{% endif %}>Retiro en local (Gratis)</option>
+                            <option value="flex" {% if pedido.metodo_entrega == 'flex' or pedido.metodo_entrega == 'flex_gratis' %}selected{% endif %}>Envío Flex</option>
+                            <option value="correo" {% if pedido.metodo_entrega == 'correo' %}selected{% endif %}>Envío por Correo Argentino</option>
+                        </select>
+                    </div>
+
+                    <div id="envio-local-aviso" style="{% if pedido_tiene_envio %}display:none;{% endif %}font-size:0.82rem;color:#5c4f43;background:#f8f5f0;padding:0.75rem 1rem;border-radius:10px;">
+                        {% if pedido_tiene_envio %}
+                        Si pasás a <strong>Retiro en local</strong>, el costo de envío baja a <strong>$0,00</strong>. Hacé clic en <strong>Recalcular envío</strong> para ver la diferencia.
+                        {% else %}
+                        Retiro en local ($0,00). Cambiá la modalidad a <strong>Envío Flex</strong> o <strong>Correo Argentino</strong> si querés agregar envío.
+                        {% endif %}
+                    </div>
+
+                    <div id="envio-campos-box" style="{% if not pedido_tiene_envio %}display:none;{% endif %}flex-direction:column;gap:0.9rem;">
+                        <div>
+                            <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;margin-bottom:0.4rem;">
+                                <label class="field-label" style="margin-bottom:0;">Dirección guardada de la clienta</label>
+                                <button type="button" id="btn-abrir-nueva-direccion-pedido" class="btn-submit" style="background:#fff;color:#1a1612;border:1.5px solid #e8dfd4;width:auto;padding:0.32rem 0.75rem;font-size:0.68rem;">
+                                    <i class="bi bi-plus-lg"></i> Agregar dirección
+                                </button>
+                            </div>
+                            <select id="envio-direccion-id" class="modern-select">
+                                <option value="">{% if pedido_tiene_envio and not direccion_actual.direccion_id and direccion_actual.calle_numero %}-- Conservar dirección actual del pedido --{% elif direcciones_cliente %}-- Seleccionar dirección guardada de la clienta --{% else %}La clienta no tiene direcciones guardadas{% endif %}</option>
+                                {% for dir in direcciones_cliente %}
+                                <option value="{{ dir.id }}"
+                                    {% if direccion_actual.direccion_id == dir.id %}selected{% endif %}>
+                                    {{ dir.etiqueta }}: {{ dir.calle }} {{ dir.numero }}, {{ dir.ciudad }}, {{ dir.provincia }} (CP {{ dir.codigo_postal }})
+                                </option>
+                                {% endfor %}
+                            </select>
+                        </div>
+
+                        <div id="envio-correo-box" style="{% if pedido.metodo_entrega != 'correo' %}display:none;{% endif %}flex-direction:column;gap:0.75rem;">
+                            <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.75rem;">
+                                <div>
+                                    <label class="field-label">Tipo de entrega Correo Argentino</label>
+                                    <select id="envio-tipo-correo" class="modern-select">
+                                        <option value="domicilio" {% if direccion_actual.tipo_correo != 'sucursal' %}selected{% endif %}>A domicilio</option>
+                                        <option value="sucursal" {% if direccion_actual.tipo_correo == 'sucursal' %}selected{% endif %}>Retiro en sucursal</option>
+                                    </select>
+                                </div>
+                                <div>
+                                    <label class="field-label">Servicio Correo Argentino</label>
+                                    <select id="envio-servicio-correo" class="modern-select">
+                                        <option value="CP" {% if direccion_actual.servicio_correo != 'EP' %}selected{% endif %}>Correo Argentino Clásico (CP)</option>
+                                        <option value="EP" {% if direccion_actual.servicio_correo == 'EP' %}selected{% endif %}>Correo Argentino Expreso (EP)</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div id="envio-sucursal-box" style="{% if direccion_actual.tipo_correo != 'sucursal' %}display:none;{% endif %}">
+                                <label class="field-label">Sucursal Correo Argentino</label>
+                                <input type="text" id="envio-sucursal-correo" class="modern-input" style="width:100%;" value="{{ direccion_actual.sucursal_correo }}">
+                                <input type="hidden" id="envio-sucursal-id" value="{{ direccion_actual.sucursal_correo_id }}">
+                            </div>
+                        </div>
+                    </div>
+
+                    <div>
+                        <button type="button" id="btn-recalcular-envio" class="btn-submit" style="background:#b8922a;width:auto;padding:0.55rem 1.2rem;">
+                            <i class="bi bi-calculator"></i> Recalcular envío
+                        </button>
+                    </div>
+                    <div id="resultado-recalculo-envio" class="d-none" style="padding:0.85rem 1rem;border-radius:10px;background:#faf7f0;border:1px solid #e8dfd4;font-size:0.82rem;"></div>
                 </div>
             </div>
         </div>
@@ -375,51 +415,509 @@
         <div class="right-col">
             <div class="card-section">
                 <div class="card-head">
-                    <i class="bi bi-clock-history"></i>
-                    <span class="card-head-title">Estado</span>
-                </div>
-                <div class="card-body-content">
-                    <select name="estado" class="modern-select">
-                        {% for value, label in pedido.opciones_estado %}
-                        <option value="{{ value }}" {% if pedido.estado == value %}selected{% endif %}>
-                            {{ label }}
-                        </option>
-                        {% endfor %}
-                    </select>
-                </div>
-            </div>
-
-            <div class="card-section">
-                <div class="card-head">
-                    <i class="bi bi-geo-alt"></i>
-                    <span class="card-head-title">Direccion de envio</span>
-                </div>
-                <div class="card-body-content">
-                    <textarea name="direccion_info" class="modern-textarea" placeholder="{% if pedido.direccion %}{{ pedido.direccion.calle }} {{ pedido.direccion.numero }}, {{ pedido.direccion.ciudad }}, {{ pedido.direccion.provincia }} ({{ pedido.direccion.codigo_postal }}){% else %}Calle, numero, ciudad, provincia, CP{% endif %}">{% if pedido.direccion_info and pedido.direccion_info != 'None' %}{{ pedido.direccion_info }}{% endif %}</textarea>
-                </div>
-            </div>
-
-            <div class="card-section">
-                <div class="card-head">
                     <i class="bi bi-receipt"></i>
-                    <span class="card-head-title">Resumen</span>
+                    <span class="card-head-title">Resumen financiero actual</span>
                 </div>
                 <div class="detail-rows">
                     <div class="detail-row">
-                        <span class="detail-lbl">Total items</span>
-                        <span class="detail-val">{{ items.count }}</span>
-                    </div>
-                    <div class="detail-row">
-                        <span class="detail-lbl">Total</span>
+                        <span class="detail-lbl">Total original</span>
                         <span class="detail-val total">{{ pedido.total|pesos }}</span>
                     </div>
+                    <div class="detail-row">
+                        <span class="detail-lbl">Envío original</span>
+                        <span class="detail-val">{{ pedido.costo_envio|pesos }}</span>
+                    </div>
+                    <div class="detail-row">
+                        <span class="detail-lbl">Efectivamente cobrado</span>
+                        <span class="detail-val" style="color:#2f6b38;">{{ pedido.monto_pagado|pesos }}</span>
+                    </div>
+                    <div class="detail-row">
+                        <span class="detail-lbl">Saldo pendiente</span>
+                        <span class="detail-val" style="color:#6E0E2E;">{{ saldo_pendiente|pesos }}</span>
+                    </div>
+                    {% if saldo_a_favor > 0 %}
+                    <div class="detail-row">
+                        <span class="detail-lbl">Saldo a favor</span>
+                        <span class="detail-val" style="color:#1976d2;">{{ saldo_a_favor|pesos }}</span>
+                    </div>
+                    {% endif %}
                 </div>
             </div>
 
-            <button type="submit" class="btn-submit">
-                <i class="bi bi-check-circle"></i> Guardar cambios
+            <div class="card-section">
+                <div class="card-head">
+                    <i class="bi bi-chat-left-text"></i>
+                    <span class="card-head-title">Motivo de la modificación</span>
+                </div>
+                <div class="card-body-content">
+                    <textarea id="motivo-modificacion-pedido" name="motivo" class="modern-textarea" placeholder="Ej: La clienta cambió el talle o actualizó su dirección de entrega (opcional)"></textarea>
+                    <small style="color:#9c8c7c;display:block;margin-top:.4rem;">
+                        Los precios históricos de productos existentes y los pagos ya registrados nunca se alteran silenciosamente.
+                    </small>
+                </div>
+            </div>
+
+            <button type="button" id="btn-previsualizar-pedido" class="btn-submit">
+                <i class="bi bi-eye"></i> Revisar cambios antes de confirmar
             </button>
+
+            <div id="caja-confirmacion-pedido" class="card-section d-none" style="border:2px solid #b8922a;">
+                <div class="card-head" style="background:#faf7f0;">
+                    <i class="bi bi-shield-check"></i>
+                    <span class="card-head-title">Resumen previo a confirmar</span>
+                </div>
+                <div class="card-body-content" id="contenido-confirmacion-pedido" style="font-size:0.82rem;"></div>
+                <div class="card-body-content" style="padding-top:0;display:flex;gap:0.5rem;">
+                    <button type="button" id="btn-confirmar-modificacion-pedido" class="btn-submit" style="background:#6E0E2E;">
+                        <i class="bi bi-check-circle"></i> Confirmar modificación
+                    </button>
+                </div>
+            </div>
         </div>
     </div>
 </form>
+
+<div class="modal fade" id="modalNuevaDireccionPedido" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content" style="border-radius:16px;border:1px solid #e8dfd4;">
+            <div class="modal-header" style="border-bottom:1px solid #f0e8dc;">
+                <h5 class="modal-title" style="font-family:'Cormorant Garamond',serif;font-weight:600;">Agregar dirección para la clienta</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Cerrar"></button>
+            </div>
+            <form id="formNuevaDireccionPedido">
+                {% csrf_token %}
+                <input type="hidden" name="cliente_id" value="{{ pedido.cliente.user_id }}">
+                <div class="modal-body" style="display:flex;flex-direction:column;gap:0.75rem;">
+                    <div id="nueva-dir-pedido-error" class="alert alert-danger d-none mb-0" style="font-size:0.8rem;"></div>
+                    <div>
+                        <label class="field-label">Etiqueta</label>
+                        <input type="text" name="etiqueta" maxlength="50" class="modern-input" style="width:100%;text-align:left;" placeholder="Ej: Casa, Trabajo" required>
+                    </div>
+                    <div style="display:grid;grid-template-columns:2fr 1fr;gap:0.65rem;">
+                        <div>
+                            <label class="field-label">Calle</label>
+                            <input type="text" name="calle" maxlength="100" class="modern-input" style="width:100%;text-align:left;" required>
+                        </div>
+                        <div>
+                            <label class="field-label">Número</label>
+                            <input type="text" name="numero" maxlength="10" class="modern-input" style="width:100%;text-align:left;" required>
+                        </div>
+                    </div>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.65rem;">
+                        <div>
+                            <label class="field-label">Localidad / Ciudad</label>
+                            <input type="text" name="ciudad" maxlength="50" class="modern-input" style="width:100%;text-align:left;" required>
+                        </div>
+                        <div>
+                            <label class="field-label">Provincia</label>
+                            <input type="text" name="provincia" class="modern-input" style="width:100%;text-align:left;" required>
+                        </div>
+                    </div>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.65rem;">
+                        <div>
+                            <label class="field-label">Código postal (4 números)</label>
+                            <input type="text" name="codigo_postal" maxlength="4" inputmode="numeric" pattern="[0-9]{4}" class="modern-input" style="width:100%;text-align:left;" required>
+                        </div>
+                        <div>
+                            <label class="field-label">Referencia (opcional)</label>
+                            <input type="text" name="referencia" maxlength="255" class="modern-input" style="width:100%;text-align:left;">
+                        </div>
+                    </div>
+                </div>
+                <div class="modal-footer" style="border-top:1px solid #f0e8dc;">
+                    <button type="button" class="btn btn-light" data-bs-dismiss="modal">Cancelar</button>
+                    <button type="submit" id="btn-guardar-nueva-dir-pedido" class="btn-submit" style="width:auto;padding:0.55rem 1.2rem;">Guardar dirección</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+<script>
+(function() {
+    const itemsIniciales = {{ items_json|safe }};
+    const variantesCatalogo = {{ variantes_json|safe }};
+    const csrfToken = '{{ csrf_token }}';
+    const editarUrl = '{% url "pedidos:editar_pedido" pedido.id %}';
+    const recalcularEnvioUrl = '{% url "pedidos:recalcular_envio_pedido" pedido.id %}';
+    const crearDireccionUrl = '{% url "users:crear_direccion_ajax" %}';
+    const metodoOriginal = '{{ pedido.metodo_entrega }}';
+
+    let lineas = itemsIniciales.map(it => ({
+        item_id: it.id,
+        variante_id: it.variante_id,
+        color: it.color || '',
+        producto: it.producto,
+        talle: it.talle,
+        cantidad: it.cantidad,
+        precio_unitario: it.precio_unitario,
+        bloqueadas: it.bloqueadas || 0,
+        tiene_nc: !!it.tiene_nc
+    }));
+
+    let previewActual = null;
+
+    function esc(s) {
+        return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    }
+    function pesosFmt(n) {
+        const val = Number(n || 0);
+        return '$' + val.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+    function mostrarError(msg) {
+        const box = document.getElementById('editar-pedido-error');
+        if (!msg) { box.classList.add('d-none'); box.textContent = ''; return; }
+        box.textContent = msg;
+        box.classList.remove('d-none');
+        box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    function invalidarPreview() {
+        previewActual = null;
+        document.getElementById('caja-confirmacion-pedido').classList.add('d-none');
+    }
+
+    function renderTabla() {
+        const tbody = document.getElementById('tabla-items-pedido');
+        if (!lineas.length) {
+            tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#9c8c7c;padding:1.5rem;">Sin productos</td></tr>';
+            return;
+        }
+        tbody.innerHTML = lineas.map((l, idx) => {
+            const bloqueadoCambioVar = l.tiene_nc || l.bloqueadas > 0;
+            const opcionesVar = variantesCatalogo.map(v => {
+                const selected = (Number(v.variante_id) === Number(l.variante_id) && (v.color || '').toLowerCase() === (l.color || '').toLowerCase()) ? 'selected' : '';
+                return `<option value="${esc(v.valor)}" ${selected}>${esc(v.etiqueta)}</option>`;
+            }).join('');
+            const valorActual = `${l.variante_id}|${l.color || ''}`;
+            const existeEnCatalogo = variantesCatalogo.some(v => v.valor.toLowerCase() === valorActual.toLowerCase());
+            const opcionActualExtra = existeEnCatalogo ? '' : `<option value="${esc(valorActual)}" selected>${esc(l.producto)} - Talle ${esc(l.talle)}${l.color ? ' - ' + esc(l.color) : ''} (actual)</option>`;
+
+            return `
+                <tr>
+                    <td>
+                        ${bloqueadoCambioVar
+                            ? `<div class="item-name">${esc(l.producto)}</div><div class="item-sku">Talle ${esc(l.talle)}${l.color ? ' · ' + esc(l.color) : ''} (protegido por cambio/NC: mín. ${l.bloqueadas})</div>`
+                            : `<select class="modern-select linea-variante" data-idx="${idx}" style="font-size:0.8rem;">${opcionActualExtra}${opcionesVar}</select>`
+                        }
+                    </td>
+                    <td>
+                        <input type="number" class="modern-input linea-cantidad" data-idx="${idx}" min="${Math.max(1, l.bloqueadas)}" value="${l.cantidad}" style="width:72px;">
+                    </td>
+                    <td class="item-price">${pesosFmt(l.precio_unitario)}</td>
+                    <td class="item-subtotal">${pesosFmt(l.precio_unitario * l.cantidad)}</td>
+                    <td>
+                        ${bloqueadoCambioVar
+                            ? '<span style="font-size:0.7rem;color:#9c8c7c;">Protegido</span>'
+                            : `<button type="button" class="btn-quitar-linea" data-idx="${idx}" style="border:none;background:none;color:#c62828;cursor:pointer;"><i class="bi bi-trash"></i></button>`
+                        }
+                    </td>
+                </tr>
+            `;
+        }).join('');
+
+        tbody.querySelectorAll('.linea-cantidad').forEach(inp => {
+            inp.addEventListener('change', () => {
+                const idx = Number(inp.dataset.idx);
+                const val = Math.max(Math.max(1, lineas[idx].bloqueadas), parseInt(inp.value || '1', 10) || 1);
+                lineas[idx].cantidad = val;
+                invalidarPreview();
+                renderTabla();
+            });
+        });
+        tbody.querySelectorAll('.linea-variante').forEach(sel => {
+            sel.addEventListener('change', () => {
+                const idx = Number(sel.dataset.idx);
+                const [vid, color = ''] = sel.value.split('|');
+                const opt = variantesCatalogo.find(v => String(v.variante_id) === String(vid) && (v.color || '') === color);
+                lineas[idx].variante_id = Number(vid);
+                lineas[idx].color = color;
+                if (opt) {
+                    lineas[idx].precio_unitario = opt.precio;
+                    lineas[idx].producto = opt.etiqueta;
+                }
+                invalidarPreview();
+                renderTabla();
+            });
+        });
+        tbody.querySelectorAll('.btn-quitar-linea').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const idx = Number(btn.dataset.idx);
+                lineas.splice(idx, 1);
+                invalidarPreview();
+                renderTabla();
+            });
+        });
+    }
+
+    document.getElementById('btn-agregar-linea-pedido').addEventListener('click', () => {
+        const sel = document.getElementById('agregar-variante-select');
+        const cantInp = document.getElementById('agregar-cantidad-input');
+        if (!sel.value) return;
+        const [vid, color = ''] = sel.value.split('|');
+        const cant = Math.max(1, parseInt(cantInp.value || '1', 10) || 1);
+        const opt = variantesCatalogo.find(v => v.valor === sel.value);
+        lineas.push({
+            item_id: null,
+            variante_id: Number(vid),
+            color: color,
+            producto: opt ? opt.etiqueta : `Variante #${vid}`,
+            talle: '',
+            cantidad: cant,
+            precio_unitario: opt ? opt.precio : 0,
+            bloqueadas: 0,
+            tiene_nc: false
+        });
+        sel.value = '';
+        cantInp.value = '1';
+        invalidarPreview();
+        renderTabla();
+    });
+
+    function actualizarVisibilidadEnvio() {
+        const metodo = document.getElementById('envio-metodo-entrega').value;
+        const localAviso = document.getElementById('envio-local-aviso');
+        const camposBox = document.getElementById('envio-campos-box');
+        const correoBox = document.getElementById('envio-correo-box');
+        if (metodo === 'local') {
+            localAviso.style.display = 'block';
+            camposBox.style.display = 'none';
+            correoBox.style.display = 'none';
+        } else {
+            localAviso.style.display = 'none';
+            camposBox.style.display = 'flex';
+            correoBox.style.display = metodo === 'correo' ? 'flex' : 'none';
+        }
+    }
+
+    const metodoSel = document.getElementById('envio-metodo-entrega');
+    if (metodoSel) {
+        metodoSel.addEventListener('change', () => {
+            actualizarVisibilidadEnvio();
+            document.getElementById('resultado-recalculo-envio').classList.add('d-none');
+            invalidarPreview();
+        });
+    }
+
+    function payloadEnvio() {
+        const metodo = document.getElementById('envio-metodo-entrega')?.value || metodoOriginal;
+        const data = { metodo_entrega: metodo };
+        if (metodo === 'local') return data;
+        const dirSel = document.getElementById('envio-direccion-id');
+        if (dirSel && dirSel.value) {
+            data.direccion_id = dirSel.value;
+        }
+        if (metodo === 'correo') {
+            const tipoCorreo = document.getElementById('envio-tipo-correo');
+            data.tipo_correo = tipoCorreo ? tipoCorreo.value : 'domicilio';
+            data.servicio_correo = document.getElementById('envio-servicio-correo')?.value || '';
+            data.sucursal_correo = (document.getElementById('envio-sucursal-correo')?.value || '').trim();
+            data.sucursal_correo_id = (document.getElementById('envio-sucursal-id')?.value || '').trim();
+        }
+        return data;
+    }
+
+    const btnAbrirNuevaDir = document.getElementById('btn-abrir-nueva-direccion-pedido');
+    if (btnAbrirNuevaDir) {
+        btnAbrirNuevaDir.addEventListener('click', () => {
+            document.getElementById('nueva-dir-pedido-error').classList.add('d-none');
+            bootstrap.Modal.getOrCreateInstance(document.getElementById('modalNuevaDireccionPedido')).show();
+        });
+    }
+
+    const formNuevaDir = document.getElementById('formNuevaDireccionPedido');
+    if (formNuevaDir) {
+        formNuevaDir.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const errBox = document.getElementById('nueva-dir-pedido-error');
+            const btnGuardarNuevaDir = document.getElementById('btn-guardar-nueva-dir-pedido');
+            errBox.classList.add('d-none');
+            btnGuardarNuevaDir.disabled = true;
+            try {
+                const resp = await fetch(crearDireccionUrl, {
+                    method: 'POST',
+                    headers: { 'X-CSRFToken': csrfToken, 'X-Requested-With': 'XMLHttpRequest' },
+                    body: new FormData(formNuevaDir)
+                });
+                const data = await resp.json();
+                if (!resp.ok || !data.success) {
+                    errBox.textContent = data.error || 'No se pudo guardar la dirección.';
+                    errBox.classList.remove('d-none');
+                    return;
+                }
+                const d = data.direccion;
+                const dirSel = document.getElementById('envio-direccion-id');
+                const opt = document.createElement('option');
+                opt.value = d.id;
+                opt.textContent = d.texto;
+                dirSel.appendChild(opt);
+                dirSel.value = String(d.id);
+                formNuevaDir.reset();
+                invalidarPreview();
+                bootstrap.Modal.getOrCreateInstance(document.getElementById('modalNuevaDireccionPedido')).hide();
+            } catch (err) {
+                errBox.textContent = 'Error de conexión al guardar la dirección.';
+                errBox.classList.remove('d-none');
+            } finally {
+                btnGuardarNuevaDir.disabled = false;
+            }
+        });
+    }
+
+    const dirGuardadaSel = document.getElementById('envio-direccion-id');
+    if (dirGuardadaSel) {
+        dirGuardadaSel.addEventListener('change', () => {
+            document.getElementById('resultado-recalculo-envio').classList.add('d-none');
+            invalidarPreview();
+        });
+    }
+    const tipoCorreoSel = document.getElementById('envio-tipo-correo');
+    if (tipoCorreoSel) {
+        tipoCorreoSel.addEventListener('change', () => {
+            const box = document.getElementById('envio-sucursal-box');
+            if (box) box.style.display = tipoCorreoSel.value === 'sucursal' ? 'block' : 'none';
+            invalidarPreview();
+        });
+    }
+
+    const btnRecalc = document.getElementById('btn-recalcular-envio');
+    if (btnRecalc) {
+        btnRecalc.addEventListener('click', async () => {
+            mostrarError('');
+            const caja = document.getElementById('resultado-recalculo-envio');
+            btnRecalc.disabled = true;
+            try {
+                const resp = await fetch(recalcularEnvioUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken },
+                    body: JSON.stringify({
+                        envio: payloadEnvio(),
+                        items: lineas.map(l => ({ variante_id: l.variante_id, cantidad: l.cantidad }))
+                    })
+                });
+                const data = await resp.json();
+                if (!resp.ok || !data.success) {
+                    mostrarError(data.error || 'No se pudo recalcular el envío.');
+                    caja.classList.add('d-none');
+                    return;
+                }
+                const diff = Number(data.diferencia_envio || 0);
+                const diffTexto = diff > 0 ? `+${pesosFmt(diff)}` : (diff < 0 ? `-${pesosFmt(Math.abs(diff))}` : '$0,00 (Sin diferencia)');
+                const avisoDiferencia = diff > 0
+                    ? `<div style="margin-top:.35rem;font-weight:700;color:#6E0E2E;">La clienta debe pagar ${pesosFmt(diff)} de diferencia por el envío.</div>`
+                    : (diff < 0
+                        ? `<div style="margin-top:.35rem;font-weight:700;color:#1976d2;">El envío sale ${pesosFmt(Math.abs(diff))} menos (baja el total / genera saldo a favor si ya estaba pagado).</div>`
+                        : `<div style="margin-top:.35rem;font-weight:700;color:#2f6b38;">Sin diferencia en el costo de envío.</div>`);
+                caja.innerHTML = `
+                    <div><strong>Servicio:</strong> ${esc(data.detalle_servicio)}</div>
+                    <div><strong>Envío original:</strong> ${pesosFmt(data.costo_original)}</div>
+                    <div><strong>Nuevo envío:</strong> ${pesosFmt(data.costo_nuevo)}</div>
+                    <div><strong>Diferencia:</strong> <span style="font-weight:700;color:${diff > 0 ? '#6E0E2E' : (diff < 0 ? '#1976d2' : '#2f6b38')};">${diffTexto}</span></div>
+                    ${avisoDiferencia}
+                `;
+                caja.classList.remove('d-none');
+                invalidarPreview();
+            } catch (e) {
+                mostrarError('Error de conexión al recalcular el envío.');
+            } finally {
+                btnRecalc.disabled = false;
+            }
+        });
+    }
+
+    document.getElementById('btn-previsualizar-pedido').addEventListener('click', async () => {
+        mostrarError('');
+        const body = {
+            confirmar: false,
+            items: lineas.map(l => ({
+                item_id: l.item_id,
+                variante_id: l.variante_id,
+                color: l.color,
+                cantidad: l.cantidad
+            })),
+            envio: payloadEnvio()
+        };
+        try {
+            const resp = await fetch(editarUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken },
+                body: JSON.stringify(body)
+            });
+            const data = await resp.json();
+            if (!resp.ok || !data.success) {
+                mostrarError(data.error || 'No se pudo previsualizar la modificación.');
+                return;
+            }
+            previewActual = {
+                operacion_id: data.operacion_id,
+                estado_hash: data.estado_hash,
+                body: body
+            };
+            const r = data.resumen;
+            const eco = r.economico;
+            const diffEco = Number(eco.diferencia_economica || 0);
+            const diffEnv = Number(r.envio.diferencia_envio || 0);
+            const stockHtml = (r.movimientos_stock || []).length
+                ? r.movimientos_stock.map(m => `<li>${m.accion === 'descuento' ? 'Descontar' : 'Restituir'} ${m.cantidad} × ${esc(m.producto)} (${esc(m.talle)}${m.color ? ', ' + esc(m.color) : ''})</li>`).join('')
+                : '<li>Sin movimiento de stock</li>';
+            document.getElementById('contenido-confirmacion-pedido').innerHTML = `
+                <div style="margin-bottom:.6rem;"><strong>Movimientos de stock:</strong><ul style="margin:.25rem 0 0 1rem;padding:0;">${stockHtml}</ul></div>
+                ${r.envio.envio_modificado ? `
+                <div style="margin-bottom:.6rem;padding:.5rem .7rem;background:#faf7f0;border-radius:8px;">
+                    <strong>Entrega / Envío (${esc(r.envio.detalle_servicio)}):</strong> ${pesosFmt(r.envio.costo_original)} → ${pesosFmt(r.envio.costo_nuevo)}
+                    (${diffEnv > 0 ? '+' : ''}${pesosFmt(diffEnv)})
+                </div>` : ''}
+                <div><strong>Total original:</strong> ${pesosFmt(eco.total_anterior)}</div>
+                <div><strong>Nuevo total:</strong> ${pesosFmt(eco.total_nuevo)}</div>
+                <div><strong>Diferencia económica:</strong> ${diffEco > 0 ? '+' : ''}${pesosFmt(diffEco)}</div>
+                <div><strong>Efectivamente cobrado:</strong> ${pesosFmt(eco.monto_pagado)}</div>
+                <div><strong>Saldo pendiente:</strong> ${pesosFmt(eco.saldo_pendiente)}</div>
+                ${Number(eco.saldo_a_favor) > 0 ? `<div style="color:#1976d2;font-weight:700;"><strong>Saldo a favor de la clienta:</strong> ${pesosFmt(eco.saldo_a_favor)}</div>` : ''}
+            `;
+            document.getElementById('caja-confirmacion-pedido').classList.remove('d-none');
+        } catch (e) {
+            mostrarError('Error de conexión al revisar los cambios.');
+        }
+    });
+
+    document.getElementById('btn-confirmar-modificacion-pedido').addEventListener('click', async () => {
+        if (!previewActual) return;
+        const motivo = (document.getElementById('motivo-modificacion-pedido').value || '').trim();
+        mostrarError('');
+        const btn = document.getElementById('btn-confirmar-modificacion-pedido');
+        btn.disabled = true;
+        try {
+            const resp = await fetch(editarUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken },
+                body: JSON.stringify({
+                    ...previewActual.body,
+                    confirmar: true,
+                    operacion_id: previewActual.operacion_id,
+                    estado_hash: previewActual.estado_hash,
+                    motivo: motivo
+                })
+            });
+            const data = await resp.json();
+            if (!resp.ok || !data.success) {
+                mostrarError(data.error || 'No se pudieron guardar los cambios.');
+                btn.disabled = false;
+                return;
+            }
+            window.location.href = data.redirect_url || '{% url "pedidos:detalle_pedido" pedido.id %}';
+        } catch (e) {
+            mostrarError('Error de conexión al confirmar la modificación.');
+            btn.disabled = false;
+        }
+    });
+
+    actualizarVisibilidadEnvio();
+    renderTabla();
+})();
+</script>
+{% include '_campo_ciudad_localidades.html' %}
+<script>
+    if (typeof iniciarCiudadesEnFormularios === 'function') {
+        iniciarCiudadesEnFormularios('#formNuevaDireccionPedido');
+    }
+</script>
 {% endblock %}

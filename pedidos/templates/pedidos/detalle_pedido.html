@@ -298,10 +298,14 @@
         </div>
     </div>
     <div class="header-actions">
-        {% if pedido.estado != 'entregado' and pedido.estado != 'cancelado' %}
+        {% if puede_editar %}
         <a href="{% url 'pedidos:editar_pedido' pedido.id %}" class="btn-act btn-edit">
             <i class="bi bi-pencil"></i> Editar
         </a>
+        {% elif motivo_bloqueo_edicion %}
+        <span class="btn-act btn-hist" style="opacity:.65;cursor:not-allowed;" title="{{ motivo_bloqueo_edicion }}">
+            <i class="bi bi-lock"></i> No editable
+        </span>
         {% endif %}
         <a href="{% url 'pedidos:historial_cliente' pedido.cliente.id %}" class="btn-act btn-hist">
             <i class="bi bi-clock-history"></i> Historial
@@ -541,6 +545,16 @@
                     <span class="detail-lbl">Pendiente</span>
                     <span class="detail-val" id="saldo-pendiente" style="color:{% if saldo_pendiente > 0 %}#6E0E2E{% else %}#2f6b38{% endif %};">{{ saldo_pendiente|pesos }}</span>
                 </div>
+                {% if saldo_a_favor > 0 %}
+                <div class="payment-row">
+                    <span class="detail-lbl">Saldo a favor de la clienta</span>
+                    <span class="detail-val" style="color:#1976d2;">{{ saldo_a_favor|pesos }}</span>
+                </div>
+                <div style="margin-top:.65rem;padding:.65rem .8rem;background:#e3f2fd;border-radius:8px;font-size:.75rem;color:#0d47a1;">
+                    <i class="bi bi-info-circle me-1"></i>
+                    El importe cobrado supera el total actual del pedido. Resolvé el saldo a favor manualmente (nota de crédito o reintegro fuera del sistema); los pagos registrados no se modifican automáticamente.
+                </div>
+                {% endif %}
             </div>
 
             {% if pago %}
@@ -709,6 +723,50 @@
                 </button>
                 {% else %}
                 <div style="font-size:.75rem; color:#9c8c7c; text-align:center;">Las notas de crédito se emiten sobre pedidos confirmados.</div>
+                {% endif %}
+            </div>
+        </div>
+
+        <!-- HISTORIAL DE MODIFICACIONES -->
+        <div class="side-card">
+            <div class="card-head">
+                <i class="bi bi-journal-text"></i>
+                <span class="card-head-title">Historial de modificaciones</span>
+            </div>
+            <div class="payment-info">
+                {% if historial_modificaciones %}
+                    {% for h in historial_modificaciones %}
+                    <div style="padding:0.75rem 0; border-bottom:1px dashed #e8dfd4;">
+                        <div style="font-size:0.72rem; color:#9c8c7c;">
+                            {{ h.fecha|date:"d/m/Y H:i" }}{% if h.usuario %} · {{ h.usuario.get_full_name|default:h.usuario.username }}{% endif %}
+                        </div>
+                        <div style="font-size:0.82rem; font-weight:600; color:#1a1612; margin-top:.2rem;">
+                            Total: {{ h.total_anterior|pesos }} → {{ h.total_nuevo|pesos }}
+                            <span style="color:{% if h.diferencia_economica > 0 %}#6E0E2E{% elif h.diferencia_economica < 0 %}#1976d2{% else %}#6b7280{% endif %};">
+                                ({% if h.diferencia_economica > 0 %}+{% endif %}{{ h.diferencia_economica|pesos }})
+                            </span>
+                        </div>
+                        {% if h.costo_envio_anterior != h.costo_envio_nuevo and h.costo_envio_nuevo is not None %}
+                        <div style="font-size:0.75rem; color:#5c4f43; margin-top:.15rem;">
+                            Envío: {{ h.costo_envio_anterior|pesos }} → {{ h.costo_envio_nuevo|pesos }}
+                        </div>
+                        {% endif %}
+                        {% if h.saldo_a_favor_nuevo > 0 %}
+                        <div style="font-size:0.74rem; color:#1976d2; margin-top:.15rem;">
+                            Saldo a favor: {{ h.saldo_a_favor_nuevo|pesos }}
+                        </div>
+                        {% endif %}
+                        {% if h.motivo %}
+                        <div style="font-size:0.74rem; color:#5c4f43; margin-top:.25rem; font-style:italic;">
+                            Motivo: {{ h.motivo }}
+                        </div>
+                        {% endif %}
+                    </div>
+                    {% endfor %}
+                {% else %}
+                <div style="text-align:center; padding:0.75rem; color:#9c8c7c; font-size:0.82rem;">
+                    Sin modificaciones registradas
+                </div>
                 {% endif %}
             </div>
         </div>

@@ -87,6 +87,164 @@ def resolver_variante_color(variante, color_nombre=None):
     )
 
 
+def resolver_variante_color_estricto(variante, color_texto=None):
+    """Resuelve el VarianteColor exacto sin usar fallback silencioso al primer color activo.
+    - Si el talle no usa stock por color: devuelve None.
+    - Si usa stock por color:
+      * Coincidencia exacta por nombre de color (case-insensitive) entre VarianteColor activos.
+      * Si viene un código hex (#RRGGBB) histórico: solo acepta si coincide con UN ÚNICO
+        VarianteColor activo de la variante (si hay 0 o más de 1, es ambiguo y falla).
+      * Si viene vacío: solo acepta si la variante tiene UN ÚNICO VarianteColor en total
+        (activo y sin otros colores cargados que generen ambigüedad).
+    En cualquier caso ambiguo o inexistente lanza ValueError (fail-closed)."""
+    if not usa_stock_por_color(variante):
+        return None
+
+    texto = (color_texto or '').strip()
+    activos = list(colores_con_stock(variante).order_by('pk'))
+
+    if texto:
+        por_nombre = [vc for vc in activos if vc.color.nombre.strip().casefold() == texto.casefold()]
+        if len(por_nombre) == 1:
+            return por_nombre[0]
+        if texto.startswith('#'):
+            por_hex = [
+                vc for vc in activos
+                if (vc.color.codigo_hex or '').strip().casefold() == texto.casefold()
+            ]
+            if len(por_hex) == 1:
+                return por_hex[0]
+            if len(por_hex) > 1:
+                raise ValueError(
+                    f'El color histórico "{texto}" de {variante.producto.nombre} '
+                    f'(talle {variante.talle.nombre}) coincide con varios colores; '
+                    'no se puede determinar con certeza qué color ajustar.'
+                )
+        raise ValueError(
+            f'No se pudo identificar el color "{texto}" para {variante.producto.nombre} '
+            f'(talle {variante.talle.nombre}) en el stock por color.'
+        )
+
+    total_colores_variante = VarianteColor.objects.filter(variante=variante).count()
+    if len(activos) == 1 and total_colores_variante == 1:
+        return activos[0]
+
+    raise ValueError(
+        f'Falta el color de {variante.producto.nombre} (talle {variante.talle.nombre}) y '
+        'el talle tiene múltiples colores; no se puede determinar con certeza qué stock ajustar.'
+    )
+
+
+def aplicar_deltas_stock(deltas, estricto=True):
+    """Aplica descuentos (delta > 0) y restituciones (delta < 0) de forma atómica en una única
+    pasada de bloqueo ordenada por pk ascendente (Variante -> VarianteColor -> Producto).
+
+    Cada elemento de `deltas` es `(variante, delta, color_nombre)`:
+    - delta > 0: descuenta `delta` unidades del stock (valida disponibilidad antes de escribir).
+    - delta < 0: restituye `abs(delta)` unidades al stock.
+
+    Devuelve la lista de movimientos aplicados (excluye los que se cancelan a 0)."""
+    entradas = [
+        (variante, int(delta), color_nombre)
+        for variante, delta, color_nombre in deltas
+        if int(delta) != 0
+    ]
+    if not entradas:
+        return []
+
+    variante_ids = sorted({variante.pk for variante, _, _ in entradas})
+    with transaction.atomic():
+        variantes = _bloquear_stock(variante_ids)
+        agrupados = {}
+        for variante_ref, delta, color_nombre in entradas:
+            variante = variantes.get(variante_ref.pk)
+            if variante is None:
+                raise ValueError('Una de las variantes involucradas ya no existe en el sistema.')
+            if estricto:
+                variante_color = resolver_variante_color_estricto(variante, color_nombre)
+            else:
+                variante_color = (
+                    resolver_variante_color(variante, color_nombre)
+                    if delta > 0
+                    else (
+                        obtener_variante_color(variante, color_nombre)
+                        or (colores_con_stock(variante).order_by('id').first() if usa_stock_por_color(variante) else None)
+                    )
+                )
+            clave = (variante.pk, variante_color.pk if variante_color else None)
+            if clave not in agrupados:
+                agrupados[clave] = {
+                    'variante': variante,
+                    'variante_color': variante_color,
+                    'delta': 0,
+                }
+            agrupados[clave]['delta'] += delta
+
+        movimientos_netos = [item for item in agrupados.values() if item['delta'] != 0]
+        if not movimientos_netos:
+            return []
+
+        # Validar todos los descuentos antes de escribir cualquier cambio
+        errores = []
+        for mov in movimientos_netos:
+            if mov['delta'] > 0:
+                variante = mov['variante']
+                vc = mov['variante_color']
+                disponible = vc.stock if vc else variante.stock
+                if mov['delta'] > disponible:
+                    detalle_color = f' color {vc.color.nombre}' if vc else ''
+                    errores.append(
+                        f'No hay stock suficiente para {variante.producto.nombre} '
+                        f'(talle {variante.talle.nombre}{detalle_color}). '
+                        f'Disponible: {disponible}, necesario: {mov["delta"]}'
+                    )
+        if errores:
+            raise ValueError(' '.join(errores))
+
+        aplicados = []
+        for mov in movimientos_netos:
+            variante = mov['variante']
+            vc = mov['variante_color']
+            delta = mov['delta']
+            if delta > 0:
+                if vc:
+                    actualizadas = VarianteColor.objects.filter(
+                        pk=vc.pk, stock__gte=delta
+                    ).update(stock=F('stock') - delta)
+                else:
+                    actualizadas = Variante.objects.filter(
+                        pk=variante.pk, stock__gte=delta
+                    ).update(stock=F('stock') - delta)
+                if not actualizadas:
+                    raise ValueError(
+                        f'No hay stock suficiente para {variante.producto.nombre} '
+                        f'(talle {variante.talle.nombre}).'
+                    )
+            else:
+                cantidad_reponer = -delta
+                if vc:
+                    VarianteColor.objects.filter(pk=vc.pk).update(stock=F('stock') + cantidad_reponer)
+                else:
+                    Variante.objects.filter(pk=variante.pk).update(stock=F('stock') + cantidad_reponer)
+
+            aplicados.append({
+                'variante_id': variante.pk,
+                'producto_id': variante.producto_id,
+                'producto': variante.producto.nombre,
+                'talle': variante.talle.nombre,
+                'color': vc.color.nombre if vc else '',
+                'delta': delta,
+                'accion': 'descuento' if delta > 0 else 'restitucion',
+                'cantidad': abs(delta),
+                'producto_archivado': bool(variante.producto.archivado),
+            })
+
+        for variante in variantes.values():
+            sincronizar_stock_variante(variante)
+
+    return aplicados
+
+
 def validar_stock(variante, cantidad, color_nombre=None):
     """Lanza ValueError si no hay stock suficiente para vender esa cantidad."""
     variante_color = resolver_variante_color(variante, color_nombre)

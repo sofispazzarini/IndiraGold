@@ -287,18 +287,24 @@ def color_desde_form(nombre, codigo_hex, producto=None):
 
 
 def tiene_ventas(producto=None, variante=None):
-    """True si el producto o talle aparece en pedidos o ventas presenciales."""
-    from pedidos.models import PedidoItem, VentaLocalItem
+    """True si el producto o talle aparece en pedidos, ventas presenciales o cambios."""
+    from pedidos.models import Cambio, CambioLinea, PedidoItem, VentaLocalItem
 
     if variante is not None:
         return (
             PedidoItem.objects.filter(variante=variante).exists()
             or VentaLocalItem.objects.filter(variante=variante).exists()
+            or Cambio.objects.filter(variante_devuelta=variante).exists()
+            or Cambio.objects.filter(variante_entregada=variante).exists()
+            or CambioLinea.objects.filter(variante=variante).exists()
         )
     return (
         PedidoItem.objects.filter(variante__producto=producto).exists()
         or VentaLocalItem.objects.filter(producto=producto).exists()
         or VentaLocalItem.objects.filter(variante__producto=producto).exists()
+        or Cambio.objects.filter(producto_devuelto=producto).exists()
+        or Cambio.objects.filter(producto_entregado=producto).exists()
+        or CambioLinea.objects.filter(producto=producto).exists()
     )
 
 

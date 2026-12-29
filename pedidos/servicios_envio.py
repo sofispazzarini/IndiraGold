@@ -464,7 +464,9 @@ def crear_envio_paqar(envio):
     email_cliente = user.email or ''
     telefono_cliente = cliente.telefono or ''
 
-    provincia_destino = normalizar_provincia(direccion.provincia if direccion else '')
+    provincia_destino = normalizar_provincia(
+        pedido.provincia or (direccion.provincia if direccion else '')
+    )
     tipo_entrega = 'homeDelivery' if envio.tipo_entrega == 'domicilio' else 'agency'
 
     config_correo = config_proveedor('correo_argentino')

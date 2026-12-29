@@ -128,6 +128,7 @@ class Pedido(models.Model):
     )
     codigo_postal = models.CharField(max_length=10, blank=True, null=True)
     localidad = models.CharField(max_length=100, blank=True, null=True)
+    provincia = models.CharField(max_length=50, blank=True, null=True)
     calle_numero = models.CharField(max_length=255, blank=True, null=True)
     cliente = models.ForeignKey(Cliente, on_delete=models.CASCADE)
     total = models.DecimalField(max_digits=10, decimal_places=2)
@@ -198,6 +199,14 @@ class Pedido(models.Model):
         null=True,
         blank=True
     )
+
+    @property
+    def saldo_a_favor(self):
+        return max(
+            (self.monto_pagado or Decimal('0.00')) - (self.total or Decimal('0.00')),
+            Decimal('0.00'),
+        )
+
     def __str__(self):
         return f"Pedido {self.id}"
 
@@ -294,6 +303,15 @@ ESTADOS_PAGO = [
     ("PAGADO", "Pagado"),
     ("PARCIAL", "Parcial"),
 ]
+
+
+class VentaLocalActivaManager(models.Manager):
+    """Manager por defecto de VentaLocal: excluye ventas eliminadas lógicamente.
+    Las vistas operativas igualmente filtran eliminada=False explícitamente como defensa en profundidad."""
+    def get_queryset(self):
+        return super().get_queryset().filter(eliminada=False)
+
+
 class VentaLocal(models.Model):
     METODOS_PAGO = (
         ('efectivo', 'Efectivo'),
@@ -374,6 +392,13 @@ class VentaLocal(models.Model):
         null=True,
         blank=True
     )
+    # Dirección propia de esta venta local (opcionales; si están cargados prevalecen sobre
+    # venta.direccion sin modificar nunca el registro general en users.Direccion).
+    calle_numero = models.CharField(max_length=255, blank=True, null=True)
+    localidad = models.CharField(max_length=100, blank=True, null=True)
+    provincia = models.CharField(max_length=50, blank=True, null=True)
+    codigo_postal = models.CharField(max_length=10, blank=True, null=True)
+    direccion_referencia = models.CharField(max_length=255, blank=True, null=True)
 
     es_regalo = models.BooleanField(default=False)
     retencion = models.DecimalField(
@@ -383,9 +408,97 @@ class VentaLocal(models.Model):
         help_text="Monto retenido por pago con tarjeta/MP"
     )
 
+    # Eliminación lógica invisible: desaparece de gestión habitual y estadísticas vigentes
+    # conservando pagos, historial y trazabilidad de stock para auditoría.
+    eliminada = models.BooleanField(default=False, db_index=True)
+    eliminada_en = models.DateTimeField(null=True, blank=True)
+    eliminada_por = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='ventas_locales_eliminadas',
+    )
+    motivo_eliminacion = models.TextField(blank=True, default='')
+    # Marca explícita de si la venta descontó stock y si ya fue restituido (idempotencia)
+    stock_descontado = models.BooleanField(default=True)
+    stock_restituido = models.BooleanField(default=False)
+    operacion_eliminacion_id = models.CharField(
+        max_length=40,
+        null=True,
+        blank=True,
+        unique=True,
+    )
+
+    objects = VentaLocalActivaManager()
+    all_objects = models.Manager()
+
+    class Meta:
+        base_manager_name = 'all_objects'
+
     def __str__(self):
 
         return f"Venta #{self.id}"
+
+    @property
+    def tiene_direccion_propia(self):
+        return any(
+            (getattr(self, campo) or '').strip()
+            for campo in ('calle_numero', 'localidad', 'provincia', 'codigo_postal', 'direccion_referencia')
+        )
+
+    @property
+    def direccion_efectiva(self):
+        """Dirección vigente de esta venta: usa los campos propios si existen y si no hace fallback
+        a venta.direccion (compatibilidad con ventas históricas sin modificar users.Direccion)."""
+        if self.tiene_direccion_propia:
+            return {
+                'calle_numero': (self.calle_numero or '').strip(),
+                'localidad': (self.localidad or '').strip(),
+                'provincia': (self.provincia or '').strip(),
+                'codigo_postal': (self.codigo_postal or '').strip(),
+                'direccion_referencia': (self.direccion_referencia or '').strip(),
+                'es_propia': True,
+            }
+        if self.direccion:
+            return {
+                'calle_numero': f'{self.direccion.calle} {self.direccion.numero}'.strip(),
+                'localidad': (self.direccion.ciudad or '').strip(),
+                'provincia': (self.direccion.provincia or '').strip(),
+                'codigo_postal': (self.direccion.codigo_postal or '').strip(),
+                'direccion_referencia': (self.direccion.referencia or '').strip(),
+                'es_propia': False,
+            }
+        return {
+            'calle_numero': '',
+            'localidad': '',
+            'provincia': '',
+            'codigo_postal': '',
+            'direccion_referencia': '',
+            'es_propia': False,
+        }
+
+    @property
+    def direccion_texto(self):
+        datos = self.direccion_efectiva
+        if not any(datos[c] for c in ('calle_numero', 'localidad', 'provincia', 'codigo_postal', 'direccion_referencia')):
+            return ''
+        partes = [p for p in (datos['calle_numero'], datos['localidad'], datos['provincia']) if p]
+        texto = ', '.join(partes)
+        if datos['codigo_postal']:
+            texto = f'{texto} - CP {datos["codigo_postal"]}' if texto else f'CP {datos["codigo_postal"]}'
+        if datos['direccion_referencia']:
+            texto = f'{texto} (Ref: {datos["direccion_referencia"]})' if texto else f'Ref: {datos["direccion_referencia"]}'
+        if not datos['es_propia'] and self.direccion and self.direccion.etiqueta:
+            texto = f'{self.direccion.etiqueta}: {texto}'
+        return texto
+
+    @property
+    def saldo_a_favor(self):
+        return max(
+            (self.monto_pagado or Decimal('0.00')) - (self.total or Decimal('0.00')),
+            Decimal('0.00'),
+        )
 
     @property
     def cantidad_unidades(self):
@@ -432,6 +545,12 @@ class VentaLocalItem(models.Model):
 
         return f"{self.producto.nombre} x{self.cantidad}"
 class PagoVentaLocal(models.Model):
+    ESTADOS_CONCILIACION = (
+        ('vigente', 'Vigente'),
+        ('pendiente_reintegro', 'Pendiente de reintegro'),
+        ('reintegrado', 'Reintegrado manualmente'),
+        ('acreditado', 'Resuelto con crédito'),
+    )
 
     venta = models.ForeignKey(
         VentaLocal,
@@ -448,6 +567,14 @@ class PagoVentaLocal(models.Model):
     retencion = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     retencion_porcentaje = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
     retencion_origen = models.CharField(max_length=20, choices=ORIGENES_RETENCION, null=True, blank=True)
+    # Conciliación separada cuando la venta local asociada fue eliminada: el cobro nunca se borra.
+    estado_conciliacion = models.CharField(
+        max_length=25,
+        choices=ESTADOS_CONCILIACION,
+        default='vigente',
+        db_index=True,
+    )
+    observacion_conciliacion = models.TextField(blank=True, default='')
 
 
 class ConfiguracionEnvio(models.Model):
@@ -891,3 +1018,63 @@ class NotaCreditoItem(models.Model):
 
     def __str__(self):
         return f"{self.pedido_item} x {self.cantidad} (NC #{self.nota_credito_id})"
+
+
+class HistorialModificacionVenta(models.Model):
+    """Registro inmutable (append-only) de modificaciones en pedidos web y ventas locales,
+    así como de eliminaciones lógicas de ventas locales y su restitución de stock."""
+
+    TIPOS_OPERACION = (
+        ('modificacion_pedido', 'Modificación de pedido web'),
+        ('modificacion_venta_local', 'Modificación de venta local'),
+        ('eliminacion_venta_local', 'Eliminación de venta local'),
+    )
+
+    tipo_operacion = models.CharField(max_length=30, choices=TIPOS_OPERACION, db_index=True)
+    pedido = models.ForeignKey(
+        'Pedido',
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='historial_modificaciones',
+    )
+    venta_local = models.ForeignKey(
+        'VentaLocal',
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='historial_modificaciones',
+    )
+    # Identificador de operación para garantizar idempotencia ante reenvíos/doble clic.
+    operacion_id = models.CharField(max_length=40, unique=True)
+    usuario = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='modificaciones_ventas',
+    )
+    fecha = models.DateTimeField(auto_now_add=True, db_index=True)
+    motivo = models.TextField()
+
+    total_anterior = models.DecimalField(max_digits=12, decimal_places=2)
+    total_nuevo = models.DecimalField(max_digits=12, decimal_places=2)
+    diferencia_economica = models.DecimalField(max_digits=12, decimal_places=2)
+    costo_envio_anterior = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    costo_envio_nuevo = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    monto_pagado_al_momento = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    saldo_pendiente_nuevo = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    saldo_a_favor_nuevo = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+
+    datos_anteriores = models.JSONField(default=dict, blank=True)
+    datos_nuevos = models.JSONField(default=dict, blank=True)
+    movimientos_stock = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        ordering = ['-fecha', '-id']
+        verbose_name = 'Historial de modificación de venta'
+        verbose_name_plural = 'Historial de modificaciones de ventas'
+
+    def __str__(self):
+        referencia = f'Pedido #{self.pedido_id}' if self.pedido_id else f'Venta local #{self.venta_local_id}'
+        return f'{self.get_tipo_operacion_display()} · {referencia} ({self.fecha:%d/%m/%Y %H:%M})'
